@@ -1,0 +1,19 @@
+{
+  "name": "factory-sandbox",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Throwaway install target for adu-factory Phase 1 acceptance.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"src/*.test.ts\"",
+    "verify": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

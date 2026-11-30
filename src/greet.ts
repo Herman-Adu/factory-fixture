@@ -1,4 +1,7 @@
-// The one working function the seeded tickets build on.
 export function greet(name: string): string {
   return `Hello, ${name}`;
+}
+
+export function shout(name: string): string {
+  return greet(name).toUpperCase();
 }

@@ -1,4 +1,4 @@
-# factory-sandbox
+# factory-fixture
 
 Throwaway install target for [adu-factory](https://github.com/Herman-Adu/adu-factory) Phase 1 acceptance. Nothing here is a product.
 

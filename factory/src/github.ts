@@ -3,7 +3,7 @@
 import { execFileSync } from "node:child_process";
 
 import type { Blocker, MergedPr } from "./frontier.ts";
-import type { IssueFacts } from "./intake.ts";
+import type { IssueComment, IssueFacts } from "./intake.ts";
 
 function api(args: string[], cwd?: string): unknown {
   const out = execFileSync("gh", ["api", ...args], {
@@ -20,15 +20,47 @@ function paged(path: string, cwd?: string): unknown[] {
 
 type Raw = Record<string, unknown>;
 
-export function getIssue(repo: string, n: number, cwd?: string): IssueFacts {
-  const i = api([`repos/${repo}/issues/${n}`], cwd) as Raw;
+/** The pure half of `getIssue`: the raw API objects in, the facts out. Tested without GitHub. */
+export function toIssueFacts(n: number, i: Raw, comments: Raw[]): IssueFacts {
+  const parent = i["parent_issue_url"];
   return {
     number: n,
     state: String(i["state"]),
     isPullRequest: i["pull_request"] != null,
     labels: ((i["labels"] as Raw[]) ?? []).map((l) => String(l["name"])),
     body: String(i["body"] ?? ""),
+    parentIssueUrl: typeof parent === "string" && parent !== "" ? parent : null,
+    comments: comments.map(toComment),
   };
+}
+
+function toComment(c: Raw): IssueComment {
+  // A deleted account has no user object; say so rather than invent an author.
+  const user = c["user"] as Raw | null | undefined;
+  return {
+    author: user ? String(user["login"]) : "ghost",
+    association: String(c["author_association"] ?? "NONE"),
+    userType: user ? String(user["type"]) : "unknown",
+    body: String(c["body"] ?? ""),
+    createdAt: String(c["created_at"] ?? ""),
+  };
+}
+
+export function getIssue(repo: string, n: number, cwd?: string): IssueFacts {
+  const i = api([`repos/${repo}/issues/${n}`], cwd) as Raw;
+  return toIssueFacts(n, i, paged(`repos/${repo}/issues/${n}/comments?per_page=100`, cwd) as Raw[]);
+}
+
+/** The parent issue's body for the agent's context, or null when it cannot be read. Only a GitHub API URL is fetched. */
+export function getParentBody(url: string, cwd?: string): string | null {
+  const m = /^https:\/\/api\.github\.com\/(repos\/[^/]+\/[^/]+\/issues\/\d+)$/.exec(url);
+  if (!m) return null;
+  try {
+    const body = (api([m[1] as string], cwd) as Raw).body;
+    return typeof body === "string" ? body : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Reads the dependencies list, never issue_dependencies_summary: the summary lags. */
@@ -39,9 +71,10 @@ export function getBlockers(repo: string, n: number, cwd?: string): Blocker[] {
   }));
 }
 
-export function getMergedPrs(repo: string, cwd?: string): MergedPr[] {
-  return (paged(`repos/${repo}/pulls?state=closed&per_page=100`, cwd) as Raw[])
-    .filter((p) => p["merged_at"] != null)
+/** Merged PRs into `base` only: a blocker merged into another branch has not reached it. */
+export function getMergedPrs(repo: string, base: string, cwd?: string): MergedPr[] {
+  return (paged(`repos/${repo}/pulls?state=closed&base=${encodeURIComponent(base)}&per_page=100`, cwd) as Raw[])
+    .filter((p) => p["merged_at"] != null && (p["base"] as Raw)["ref"] === base)
     .map((p) => ({ number: Number(p["number"]), headRef: String((p["head"] as Raw)["ref"]) }));
 }
 
@@ -51,6 +84,11 @@ export function isPrMerged(repo: string, pr: number, cwd?: string): boolean {
 
 export function closeIssue(repo: string, n: number, cwd?: string): void {
   api(["-X", "PATCH", `repos/${repo}/issues/${n}`, "-f", "state=closed", "-f", "state_reason=completed"], cwd);
+}
+
+/** Create-only: there is no edit and no delete here, so a posted comment is never rewritten. */
+export function postComment(repo: string, n: number, body: string, cwd?: string): void {
+  api(["-X", "POST", `repos/${repo}/issues/${n}/comments`, "-f", `body=${body}`], cwd);
 }
 
 export function repoOf(cwd?: string): string {

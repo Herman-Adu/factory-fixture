@@ -36,18 +36,25 @@ export const GateResult = z.object({
 });
 export type GateResult = z.infer<typeof GateResult>;
 
+export const JOB_SCHEMA_VERSION = 4;
+
 export const JobSchema = z.object({
-  schemaVersion: z.literal(1),
+  // 3: history entries may carry a `reason` (job reopen). 4: verdict entries may carry `costUsd`, and intake ones `raw` (the saved raw-result file behind them).
+  // readJob lifts version 2 and 3 files.
+  schemaVersion: z.literal(JOB_SCHEMA_VERSION),
   issue: z.number().int().min(1),
   stage: Stage,
   round: z.number().int().min(1),
+  // The round at which the current retry budget began. `round` only ever climbs (verdicts
+  // and gate results are keyed by it); a human resuming a job restarts the budget here.
+  budgetStart: z.number().int().min(1),
   // Allowed values are the project's, set in config.json, so this stays a slug here.
   surface: z.string().regex(/^[a-z][a-z-]*$/),
   risk: Risk.nullable(),
-  history: z.array(z.object({ stage: Stage, at: Iso, by: z.string() })).min(1),
+  history: z.array(z.object({ stage: Stage, at: Iso, by: z.string(), reason: z.string().optional() })).min(1),
   gate: GateResult.nullable(),
   verdicts: z.array(
-    z.object({ agent: z.string(), round: z.number().int().min(1), verdict: Verdict, at: Iso }),
+    z.object({ agent: z.string(), round: z.number().int().min(1), verdict: Verdict, at: Iso, costUsd: z.number().min(0).optional(), raw: z.string().optional() }),
   ),
   pr: z.number().int().min(1).nullable(),
   timings: z.object({ startedAt: Iso, updatedAt: Iso, finishedAt: Iso.nullable() }),
@@ -68,25 +75,50 @@ export const ChecksSchema = z.object({
 });
 export type Checks = z.infer<typeof ChecksSchema>;
 
+export const CONFIG_SCHEMA_VERSION = 2;
+
 export const ConfigSchema = z.object({
-  schemaVersion: z.literal(1),
+  // 2: adds riskFloor.
+  schemaVersion: z.literal(CONFIG_SCHEMA_VERSION),
   queueLabel: z.string().min(1),
   concurrency: z.number().int().min(1),
   maxRounds: z.number().int().min(1),
   autoMerge: z.boolean(),
   surfaces: z.array(z.string()).min(1),
   exclusiveSurfaces: z.array(z.string()),
+  /** The least risk a surface can have: intake records max(agent risk, floor[job surface]). */
+  riskFloor: z.record(z.string(), Risk),
   protectedPaths: z.array(z.string()),
   models: z.object({
     intake: z.string(), builder: z.string(), reviewer: z.string(), approver: z.string(),
   }),
+  /** Optional: tier name to Claude Code model alias, overriding src/agents.ts DEFAULT_TIERS. */
+  tiers: z.record(z.string(), z.string()).optional(),
   routing: z.object({
     always: z.array(z.string()),
     bySurface: z.record(z.string(), z.array(z.string())),
     byRisk: z.record(z.string(), z.array(z.string())),
   }),
+}).superRefine((c, ctx) => {
+  for (const s of Object.keys(c.riskFloor)) {
+    if (!c.surfaces.includes(s)) {
+      ctx.addIssue({ code: "custom", path: ["riskFloor", s], message: `riskFloor names "${s}", which is not one of config.surfaces` });
+    }
+  }
 });
 export type Config = z.infer<typeof ConfigSchema>;
+
+/** factory.lock.json: written by bin/install. `agents` is the sha256 of each file in factory/agents. */
+export const FactoryLockSchema = z.object({
+  schemaVersion: z.literal(1),
+  template: z.string(),
+  sha: z.string(),
+  installedAt: z.string(),
+  agents: z.record(z.string(), z.string()).optional(),
+  /** The work chain's owned files, path to sha256: what a later install may safely remove. */
+  chain: z.record(z.string(), z.string()).optional(),
+});
+export type FactoryLock = z.infer<typeof FactoryLockSchema>;
 
 export const WorktreeConfigSchema = z.object({
   base: z.string().default("main"),

@@ -53,7 +53,9 @@ export function refusal(job: Job, to: Stage, config: Config, facts: Facts = {}):
   if (!EDGES[from].includes(to)) {
     return `no such edge (allowed from ${from}: ${EDGES[from].join(", ") || "none, it is terminal"})`;
   }
-  const budgetLeft = job.round < config.maxRounds;
+  // Attempts used in the current budget; a human resume starts a new one.
+  const attempt = job.round - job.budgetStart + 1;
+  const budgetLeft = attempt < config.maxRounds;
 
   switch (`${from}>${to}`) {
     case "intake>build":
@@ -72,11 +74,14 @@ export function refusal(job: Job, to: Stage, config: Config, facts: Facts = {}):
       return gatePassed(job.gate, job, "pre-review") ? null : "review requires a passing gate for this round";
     case "gate>build":
       if (!gateFailed(job.gate, job)) return "the gate has not failed this round";
-      return budgetLeft ? null : `round ${job.round} is the last (maxRounds ${config.maxRounds}); this goes to needs-human`;
+      return budgetLeft ? null : `attempt ${attempt} is the last (maxRounds ${config.maxRounds}); this goes to needs-human`;
     case "gate>needs-human":
       if (!gateFailed(job.gate, job)) return "the gate has not failed this round";
-      return budgetLeft ? `round ${job.round} of ${config.maxRounds}: send it back to build` : null;
+      return budgetLeft ? `attempt ${attempt} of ${config.maxRounds}: send it back to build` : null;
     case "gate>merging":
+      // The return leg of merging>gate: it must not be a way round the approvals.
+      if (verdictOf(job, "approver") !== "APPROVE") return "merge requires the approver's APPROVE";
+      if (!config.autoMerge) return "autoMerge is off: a human merges the PR";
       return gatePassed(job.gate, job, "pre-merge") ? null : "merging requires a passing pre-merge gate";
 
     case "review>approve":
@@ -88,11 +93,21 @@ export function refusal(job: Job, to: Stage, config: Config, facts: Facts = {}):
       if (given.includes(null)) {
         return `waiting for ${reviewers.filter((_, i) => given[i] === null).join(", ")}`;
       }
+      // Approval is explicit: absence of CHANGES is not enough. REJECT or ESCALATE
+      // from a reviewer is not something a rebuild answers, so it goes to a human.
       const changes = given.includes("CHANGES");
-      if (to === "approve") return changes ? "a reviewer asked for CHANGES" : null;
-      if (!changes) return "every reviewer approved; this goes to approve";
-      if (to === "build") return budgetLeft ? null : `round ${job.round} is the last; this goes to needs-human`;
-      return budgetLeft ? `round ${job.round} of ${config.maxRounds}: send it back to build` : null;
+      const unfit = given.filter((v) => v !== "APPROVE" && v !== "CHANGES");
+      if (to === "approve") {
+        if (changes) return "a reviewer asked for CHANGES";
+        return unfit.length > 0 ? `every routed reviewer must APPROVE (got ${unfit.join(", ")})` : null;
+      }
+      if (!changes && unfit.length === 0) return "every reviewer approved; this goes to approve";
+      if (to === "build") {
+        if (unfit.length > 0) return `a reviewer gave ${unfit.join(", ")}; this goes to needs-human`;
+        return budgetLeft ? null : `attempt ${attempt} is the last; this goes to needs-human`;
+      }
+      if (unfit.length > 0) return null;
+      return budgetLeft ? `attempt ${attempt} of ${config.maxRounds}: send it back to build` : null;
     }
 
     case "approve>merging":
@@ -103,6 +118,7 @@ export function refusal(job: Job, to: Stage, config: Config, facts: Facts = {}):
       return verdictOf(job, "approver") === "ESCALATE" ? null : "the approver has not ESCALATEd";
 
     case "merging>merged":
+      if (!facts.prMerged) return "the PR is not merged on the git host";
       return gatePassed(job.gate, job, "pre-merge") ? null : "merged requires a passing pre-merge gate";
     case "needs-human>merged":
       return facts.prMerged ? null : "the PR is not merged on the git host";
@@ -127,18 +143,20 @@ export function transition(job: Job, to: Stage, config: Config, by: string, now:
     ...job,
     stage: to,
     round: backToBuild ? job.round + 1 : job.round,
+    // A human resuming a job is new information: the builder gets a fresh budget.
+    budgetStart: job.stage === "needs-human" && to === "build" ? job.round + 1 : job.budgetStart,
     gate: to === "build" ? null : job.gate,
     history: [...job.history, { stage: to, at, by }],
     timings: { ...job.timings, updatedAt: at, finishedAt: done ? at : job.timings.finishedAt },
   };
 }
 
-export function recordVerdict(job: Job, agent: string, verdict: Verdict, now: Date, risk?: Risk): Job {
+export function recordVerdict(job: Job, agent: string, verdict: Verdict, now: Date, risk?: Risk, costUsd?: number): Job {
   const at = now.toISOString();
   return {
     ...job,
     risk: risk ?? job.risk,
-    verdicts: [...job.verdicts, { agent, round: job.round, verdict, at }],
+    verdicts: [...job.verdicts, { agent, round: job.round, verdict, at, ...(costUsd === undefined ? {} : { costUsd }) }],
     timings: { ...job.timings, updatedAt: at },
   };
 }
@@ -148,4 +166,31 @@ export function recordGate(job: Job, gate: GateResult, now: Date): Job {
     throw new IllegalMove(job.stage, job.stage, "a gate result can only be recorded in the gate stage");
   }
   return { ...job, gate, timings: { ...job.timings, updatedAt: now.toISOString() } };
+}
+
+/**
+ * The human-only way back from `rejected`. Deliberately not an edge in EDGES:
+ * `rejected` stays terminal for the stage machine, and only bin/job's `reopen`
+ * calls this. History and every earlier verdict are kept; the next intake
+ * verdict supersedes the old one (it is recorded in a new round).
+ */
+export function reopen(job: Job, reason: string, by: string, now: Date): Job {
+  if (job.stage !== "rejected") {
+    throw new IllegalMove(job.stage, "intake", `only a rejected job can be reopened, this one is ${job.stage}`);
+  }
+  if (reason.trim() === "") throw new IllegalMove(job.stage, "intake", "a reason is required");
+  if (by.trim() === "") throw new IllegalMove(job.stage, "intake", "who is reopening it (by) is required");
+  const at = now.toISOString();
+  return {
+    ...job,
+    stage: "intake",
+    // A new round: the old REJECT belongs to the last one, so it cannot rubber-stamp
+    // `intake>rejected` again before intake has actually run. Verdicts stay in the list.
+    round: job.round + 1,
+    budgetStart: job.round + 1,
+    // The rejected round's risk is not the new intake's: clear it so intake PROCEED must classify.
+    risk: null,
+    history: [...job.history, { stage: "intake", at, by, reason }],
+    timings: { ...job.timings, updatedAt: at, finishedAt: null },
+  };
 }

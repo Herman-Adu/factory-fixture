@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 
-import { greet, shout, shoutAll } from "./greet.ts";
+import { greet, repeat, shout, shoutAll } from "./greet.ts";
 
 it("greets by name", () => {
   assert.equal(greet("Ada"), "Hello, Ada");
@@ -13,4 +13,8 @@ it("shouts", () => {
 
 it("shouts every name", () => {
   assert.deepEqual(shoutAll(["Ada", "Bo"]), ["HELLO, ADA", "HELLO, BO"]);
+});
+
+it("repeats the name", () => {
+  assert.equal(repeat("Ada", 3), "Ada Ada Ada");
 });

@@ -50,7 +50,7 @@ export function configVersionProblem(file: string): string | null {
 }
 
 export const jobId = (issue: number) => `issue-${issue}`;
-const jobDir = (root: string, id: string) => path.join(root, "factory/jobs", id);
+export const jobDir = (root: string, id: string) => path.join(root, "factory/jobs", id);
 const jobFile = (root: string, id: string) => path.join(jobDir(root, id), "job.json");
 
 export function readJob(root: string, id: string): Job {
@@ -173,7 +173,7 @@ export function nextAction(job: Job): string {
     // `job intake` only creates a job and now refuses an existing one; a queued job moves on by advance.
     case "queued": return `run: job advance ${job.issue} intake`;
     case "intake": return "run the intake agent";
-    case "build": return `run the builder (round ${job.round})`;
+    case "build": return `run the builder: node factory/bin/job.ts build-run ${job.issue} (round ${job.round})`;
     case "gate": return job.gate && job.gate.round === job.round ? "advance on the recorded gate result" : "run the gate";
     case "review": return "run the routed reviewers";
     case "approve": return "run the approver";

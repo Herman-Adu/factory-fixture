@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 
 import type { Blocker, MergedPr } from "./frontier.ts";
 import type { IssueComment, IssueFacts } from "./intake.ts";
+import type { QueueIssue } from "./queue.ts";
 
 function api(args: string[], cwd?: string): unknown {
   const out = execFileSync("gh", ["api", ...args], {
@@ -46,6 +47,17 @@ function toComment(c: Raw): IssueComment {
   };
 }
 
+/** The open issues carrying a label, pull requests left out (the issues API lists both). */
+export function toQueueIssues(raw: Raw[]): QueueIssue[] {
+  return raw
+    .filter((i) => i["pull_request"] == null)
+    .map((i) => ({ number: Number(i["number"]), title: String(i["title"] ?? ""), labels: ((i["labels"] as Raw[]) ?? []).map((l) => String(l["name"])) }));
+}
+
+export function listQueued(repo: string, label: string, cwd?: string): QueueIssue[] {
+  return toQueueIssues(paged(`repos/${repo}/issues?state=open&labels=${encodeURIComponent(label)}&per_page=100`, cwd) as Raw[]);
+}
+
 export function getIssue(repo: string, n: number, cwd?: string): IssueFacts {
   const i = api([`repos/${repo}/issues/${n}`], cwd) as Raw;
   return toIssueFacts(n, i, paged(`repos/${repo}/issues/${n}/comments?per_page=100`, cwd) as Raw[]);
@@ -78,12 +90,25 @@ export function getMergedPrs(repo: string, base: string, cwd?: string): MergedPr
     .map((p) => ({ number: Number(p["number"]), headRef: String((p["head"] as Raw)["ref"]) }));
 }
 
+/** The open PR whose head is `owner:branch`, or null. The body is what its `Closes #n` line is read from. */
+export function findOpenPr(repo: string, branch: string, cwd?: string): { number: number; draft: boolean; body: string } | null {
+  const owner = repo.split("/")[0] as string;
+  const prs = api([`repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}`], cwd) as Raw[] | null;
+  const pr = prs?.[0];
+  return pr ? { number: Number(pr["number"]), draft: pr["draft"] === true, body: String(pr["body"] ?? "") } : null;
+}
+
 export function isPrMerged(repo: string, pr: number, cwd?: string): boolean {
   return (api([`repos/${repo}/pulls/${pr}`], cwd) as Raw)["merged"] === true;
 }
 
 export function closeIssue(repo: string, n: number, cwd?: string): void {
   api(["-X", "PATCH", `repos/${repo}/issues/${n}`, "-f", "state=closed", "-f", "state_reason=completed"], cwd);
+}
+
+/** Closes a pull request without merging it. */
+export function closePr(repo: string, pr: number, cwd?: string): void {
+  api(["-X", "PATCH", `repos/${repo}/pulls/${pr}`, "-f", "state=closed"], cwd);
 }
 
 /** Create-only: there is no edit and no delete here, so a posted comment is never rewritten. */

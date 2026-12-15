@@ -2,36 +2,70 @@
 //
 //   node factory/bin/job.ts init <issue> <surface>       job in `queued`, no GitHub needed
 //   node factory/bin/job.ts intake <issue>               checks the ticket + frontier, creates the job
+//   node factory/bin/job.ts create <issue>              job in `queued` for an open, labelled issue; refuses when no slot is free
+//   node factory/bin/job.ts queue                        one line per issue: action issue job stage note (read-only)
 //   node factory/bin/job.ts show <issue>
 //   node factory/bin/job.ts list
 //   node factory/bin/job.ts verdict <issue> <agent> <VERDICT> [--risk low|medium|high]
 //   node factory/bin/job.ts intake-record <issue> <run.json>   the intake agent's `claude -p` result: the spine decides
 //   node factory/bin/job.ts intake-post <issue>     post again the comment for the recorded verdict (no agent, no stage change)
 //   node factory/bin/job.ts intake-run <issue>      launch the intake agent, record its verdict, move the job, comment
+//   node factory/bin/job.ts build-run <issue>       make the worktree, launch the builder, record its verdict and cost, move the job
+//   node factory/bin/job.ts review-run <issue>      run every routed reviewer in parallel, record each verdict and cost, move the job
 //   node factory/bin/job.ts stub <issue> <agent>         canned verdict (Phase 1)
-//   node factory/bin/job.ts advance <issue> <stage> [--by who] [--pr n]
+//   node factory/bin/job.ts advance <issue> <stage> [--by who] [--pr n] [--worktree path]   (--worktree: required for build -> gate)
 //   node factory/bin/job.ts reviewers <issue>            the routed reviewers
 //   node factory/bin/job.ts resume <issue>               what to do next, from files
 //   node factory/bin/job.ts reopen <issue> --reason "<text>" --by <name>   human only: rejected -> intake
+//   node factory/bin/job.ts feedback <issue> [--by who]   needs-human -> build; the text is on stdin
+//   node factory/bin/job.ts reject <issue> [--by who]      needs-info|needs-human -> rejected; the reason is on stdin, posted on the issue, the PR closed
+//   node factory/bin/job.ts summary [<issue>...]           one table: job, issue, stage, round, PR, cost, time, and a total
 //   node factory/bin/job.ts reconcile <issue>            human merged the PR: close the issue
 //
 // Exit codes: 0 ok, 1 error, 2 usage, 3 refused (illegal move / blocked ticket).
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
 import fs from "node:fs";
 
+import { BUILD_FILE, parseBuildMd } from "../src/build.ts";
+import { observeBranch } from "../src/build-observe.ts";
+import { BUILD_TIMEOUT_MS, type WorktreeInfo } from "../src/build-launch.ts";
+import { runBuild } from "../src/build-run.ts";
+import { REVIEW_TIMEOUT_MS } from "../src/review-launch.ts";
+import { branchDiff } from "../src/review-observe.ts";
+import { runReviews } from "../src/review-run.ts";
 import { classifyBlockers, isUnblocked } from "../src/frontier.ts";
 import * as gh from "../src/github.ts";
 import { checkIntake, surfaceOf } from "../src/intake.ts";
 import { postIntakeComment } from "../src/intake-comment.ts";
 import { postRecordedIntake, runIntake } from "../src/intake-run.ts";
 import { recordIntake } from "../src/intake-result.ts";
+import { feedback, rejectJob } from "../src/human.ts";
+import { costOf, createRefusals, formatRow, hasReply, planQueue, slotRefusal, summaryTable } from "../src/queue.ts";
 import { route } from "../src/route.ts";
 import { Risk, Stage, Verdict } from "../src/schemas.ts";
-import { IllegalMove, recordVerdict, reopen, transition } from "../src/stages.ts";
-import { JobExists, createJob, jobExists, jobId, listJobs, loadConfig, loadWorktreeConfig, mainRoot, newJob, nextAction, readJob, writeJob } from "../src/store.ts";
+import { loadAgents } from "../src/agents.ts";
+import { IllegalMove, recordVerdict, reopen, transition, type Facts } from "../src/stages.ts";
+import { JobExists, createJob, jobExists, jobId, listJobs, loadChecks, loadConfig, loadWorktreeConfig, mainRoot, newJob, nextAction, readJob, writeJob } from "../src/store.ts";
 import { stubVerdict } from "../src/stubs.ts";
 
 class Usage extends Error {}
+
+/** The branch and path for an issue, made by the repo's own worktree script, never by hand. */
+function makeWorktree(root: string, issue: number): WorktreeInfo {
+  const script = path.join(root, "factory/bin/worktree.ts");
+  const run = (...a: string[]) => {
+    const p = spawnSync(process.execPath, [script, ...a], { cwd: root, encoding: "utf8" });
+    if (p.status !== 0) throw new Error(`worktree ${a[0]} failed: ${(p.stderr || p.stdout).trim()}`);
+    return p.stdout.trim().split(/\r?\n/).at(-1) as string;
+  };
+  const branch = run("name", String(issue));
+  return { path: run("create", branch), branch, base: loadWorktreeConfig(root).base };
+}
+
+/** The roles this repo has an agent for, from factory/agents. */
+const agentRoles = (root: string) => new Set(loadAgents(path.join(root, "factory/agents")).map((a) => a.role));
 
 function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(`--${name}`);
@@ -43,7 +77,10 @@ function issueArg(s: string | undefined): number {
   return Number(s);
 }
 
-function main(argv: string[]): number {
+/** Who is at the keyboard, for the note a human leaves. */
+const operator = (): string => os.userInfo().username;
+
+async function main(argv: string[]): Promise<number> {
   const [cmd, ...args] = argv;
   const root = mainRoot();
   const config = loadConfig(root);
@@ -57,6 +94,34 @@ function main(argv: string[]): number {
       const job = newJob(n, surface, now, "init");
       createJob(root, job);
       console.log(`${jobId(n)} created in queued`);
+      return 0;
+    }
+
+    case "create": {
+      const n = issueArg(args[0]);
+      if (jobExists(root, jobId(n))) throw JobExists.of(root, jobId(n), n);
+      const issue = gh.getIssue(gh.repoOf(root), n, root);
+      const problems = createRefusals(issue, config, listJobs(root), agentRoles(root));
+      if (problems.length > 0) {
+        console.error(`#${n} cannot be queued:\n- ${problems.join("\n- ")}`);
+        return 3;
+      }
+      const surface = surfaceOf(issue.labels) as string;
+      createJob(root, newJob(n, surface, now, "create"));
+      console.log(`${jobId(n)} created in queued, surface ${surface}`);
+      return 0;
+    }
+
+    case "queue": {
+      const repo = gh.repoOf(root);
+      const jobs = listJobs(root);
+      const rows = planQueue({
+        issues: gh.listQueued(repo, config.queueLabel, root),
+        jobs, config, roles: agentRoles(root),
+        replied: (job) => hasReply(job, gh.getIssue(repo, job.issue, root).comments),
+        prMerged: (job) => job.pr !== null && gh.isPrMerged(repo, job.pr, root),
+      });
+      for (const r of rows) console.log(formatRow(r));
       return 0;
     }
 
@@ -144,12 +209,69 @@ function main(argv: string[]): number {
       return c.posted ? 0 : 3;
     }
 
+    case "build-run": {
+      const n = issueArg(args[0]);
+      const repo = gh.repoOf(root);
+      const r = runBuild(root, n, config, loadChecks(root), {
+        readVersion: () => {
+          const p = spawnSync("claude", ["--version"], { encoding: "utf8" });
+          return p.error || p.status !== 0 ? null : p.stdout;
+        },
+        worktree: (issue) => makeWorktree(root, issue),
+        runClaude: (cargs, prompt, cwd) => {
+          const p = spawnSync("claude", cargs, { cwd, input: prompt, encoding: "utf8", timeout: BUILD_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
+          return p.error || p.status !== 0 ? null : p.stdout; // fail closed on a non-zero exit
+        },
+        observe: (wt, branch, issue) => observeBranch(wt, branch, issue, repo),
+      }, now);
+      if (!r.ok) {
+        console.error(`build run refused, nothing recorded: ${r.reason}`);
+        return 3;
+      }
+      console.log(`build: STATUS ${r.status}, ${jobId(n)} is now ${r.stage}${r.costUsd === null ? "" : `, cost $${r.costUsd}`}`);
+      if (r.refused !== null) {
+        console.error(`not moved to gate: ${r.refused}`);
+        return 3;
+      }
+      return 0;
+    }
+
+    case "review-run": {
+      const n = issueArg(args[0]);
+      const r = await runReviews(root, n, config, {
+        readVersion: () => {
+          const p = spawnSync("claude", ["--version"], { encoding: "utf8" });
+          return p.error || p.status !== 0 ? null : p.stdout;
+        },
+        worktree: (issue) => makeWorktree(root, issue),
+        diff: branchDiff,
+        // Async, so the reviewers run side by side; a non-zero exit or a timeout fails closed.
+        runClaude: (cargs, prompt, cwd) => new Promise((resolve) => {
+          const child = spawn("claude", cargs, { cwd, stdio: ["pipe", "pipe", "ignore"], timeout: REVIEW_TIMEOUT_MS });
+          const out: Buffer[] = [];
+          child.stdout.on("data", (d: Buffer) => out.push(d));
+          child.on("error", () => resolve(null));
+          child.on("close", (code) => resolve(code === 0 ? Buffer.concat(out).toString("utf8") : null));
+          child.stdin.on("error", () => { /* the child exited before reading the prompt: close reports it */ });
+          child.stdin.end(prompt);
+        }),
+      }, now);
+      if (!r.ok) {
+        console.error(`review run refused, nothing recorded: ${r.reason}`);
+        return 3;
+      }
+      for (const v of r.reviews) console.log(`${v.agent}: ${v.verdict}${v.costUsd === null ? "" : `, cost $${v.costUsd}`}`);
+      for (const f of r.failed) console.error(`${f.agent}: not recorded: ${f.reason}`);
+      console.log(`${jobId(n)} is now ${r.stage}`);
+      return r.failed.length === 0 ? 0 : 3;
+    }
+
     case "show":
       console.log(JSON.stringify(readJob(root, jobId(issueArg(args[0]))), null, 2));
       return 0;
 
     case "list":
-      for (const j of listJobs(root)) console.log(`${jobId(j.issue)}\t${j.stage}\tround ${j.round}\t${j.surface}\t${j.risk ?? "-"}`);
+      for (const j of listJobs(root)) console.log(`${jobId(j.issue)}\t${j.stage}\tround ${j.round}\t${j.surface}\t${j.risk ?? "-"}\t${costOf(j).toFixed(2)}`);
       return 0;
 
     case "verdict": {
@@ -180,7 +302,19 @@ function main(argv: string[]): number {
       const prFlag = flag(args, "pr");
       if (prFlag) job = { ...job, pr: Number(prFlag) };
       // The one fact the spine has to look up itself: has a human merged the PR?
-      const facts = to === "merged" && job.pr !== null ? { prMerged: gh.isPrMerged(gh.repoOf(root), job.pr, root) } : {};
+      const facts: Facts = to === "merged" && job.pr !== null ? { prMerged: gh.isPrMerged(gh.repoOf(root), job.pr, root) } : {};
+      if (job.stage === "build" && to === "gate") {
+        const wt = flag(args, "worktree");
+        if (!wt) throw new Usage("build -> gate needs --worktree <path>: the spine looks at the branch, the PR and the tree itself");
+        const file = path.join(root, "factory/jobs", jobId(n), BUILD_FILE);
+        const report = fs.existsSync(file) ? parseBuildMd(fs.readFileSync(file, "utf8")) : null;
+        const branch = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: wt, encoding: "utf8" }).stdout.trim();
+        if (branch === "" || branch === "HEAD") throw new Usage(`${wt} is not on a branch (detached HEAD); the PR is looked up by branch`);
+        facts.build = { ...observeBranch(wt, branch, n, gh.repoOf(root)), report };
+      }
+      // A job coming back to work takes a slot like a new one: concurrency is a rule of the spine, not of the skill.
+      const full = slotRefusal(job.stage, to, listJobs(root), agentRoles(root), config);
+      if (full !== null) throw new IllegalMove(job.stage, to, full);
       job = transition(job, to, config, flag(args, "by") ?? "orchestrator", now, facts);
       writeJob(root, job);
       console.log(`${jobId(n)}: ${job.stage} (round ${job.round})`);
@@ -218,24 +352,53 @@ function main(argv: string[]): number {
       return 0;
     }
 
+    case "feedback": {
+      const n = issueArg(args[0]);
+      const job = feedback(root, n, fs.readFileSync(0, "utf8"), flag(args, "by") ?? operator(), config, agentRoles(root), now);
+      console.log(`${jobId(n)}: build (round ${job.round}), feedback saved`);
+      return 0;
+    }
+
+    case "reject": {
+      const n = issueArg(args[0]);
+      const repo = gh.repoOf(root);
+      const r = rejectJob(root, n, fs.readFileSync(0, "utf8"), flag(args, "by") ?? operator(), config, {
+        postComment: (body) => gh.postComment(repo, n, body, root),
+        closePr: (pr) => gh.closePr(repo, pr, root),
+      }, now);
+      console.log(`${jobId(n)}: rejected`);
+      for (const p of r.problems) console.error(`${p}; do it by hand`);
+      return r.problems.length === 0 ? 0 : 1;
+    }
+
+    case "summary": {
+      const wanted = args.map((a) => issueArg(a));
+      const jobs = listJobs(root).filter((j) => wanted.length === 0 || wanted.includes(j.issue)).sort((a, b) => a.issue - b.issue);
+      console.log(summaryTable(jobs));
+      return 0;
+    }
+
     case "reopen": {
       const n = issueArg(args[0]);
       const reason = flag(args, "reason");
       const by = flag(args, "by");
       if (!reason || !by || reason.startsWith("--") || by.startsWith("--")) throw new Usage('reopen needs --reason "<text>" and --by <name>');
-      const job = reopen(readJob(root, jobId(n)), reason, by, now);
+      const before = readJob(root, jobId(n));
+      const full = slotRefusal(before.stage, "intake", listJobs(root), agentRoles(root), config);
+      if (full !== null) throw new IllegalMove(before.stage, "intake", full);
+      const job = reopen(before, reason, by, now);
       writeJob(root, job);
       console.log(`${jobId(n)}: reopened to ${job.stage} by ${by}`);
       return 0;
     }
 
     default:
-      throw new Usage("usage: init | intake | intake-record | intake-run | intake-post | show | list | verdict | stub | advance | reviewers | resume | reopen | reconcile");
+      throw new Usage("usage: init | create | queue | intake | intake-record | intake-run | intake-post | build-run | review-run | show | list | verdict | stub | advance | reviewers | resume | feedback | reject | summary | reopen | reconcile");
   }
 }
 
 try {
-  process.exitCode = main(process.argv.slice(2));
+  process.exitCode = await main(process.argv.slice(2));
 } catch (e) {
   if (e instanceof Usage) {
     console.error(`job: ${e.message}`);

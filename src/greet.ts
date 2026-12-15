@@ -10,3 +10,11 @@ export function shout(name: string): string {
 export function shoutAll(names: string[]): string[] {
   return names.map(shout);
 }
+
+/** The upper-case first letter of each space-separated word. */
+export function initials(name: string): string {
+  return name
+    .split(" ")
+    .map((word) => word.charAt(0).toUpperCase())
+    .join("");
+}

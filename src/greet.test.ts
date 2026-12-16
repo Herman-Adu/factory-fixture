@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 
-import { greet, repeat, shout, shoutAll, truncate, wrap } from "./greet.ts";
+import { count, greet, repeat, shout, shoutAll, truncate, wrap } from "./greet.ts";
 
 it("greets by name", () => {
   assert.equal(greet("Ada"), "Hello, Ada");
@@ -47,4 +47,12 @@ it("collapses runs of spaces when wrapping", () => {
 
 it("wraps empty text as an empty string", () => {
   assert.equal(wrap("", 5), "");
+});
+
+it("counts the occurrences of a character", () => {
+  assert.equal(count("banana", "a"), 3);
+});
+
+it("counts an absent character as zero", () => {
+  assert.equal(count("banana", "z"), 0);
 });

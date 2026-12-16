@@ -40,3 +40,8 @@ export function wrap(text: string, width: number): string {
   }
   return [...lines, line].join("\n");
 }
+
+/** Counts how many times the single character `char` occurs in `text`. */
+export function count(text: string, char: string): number {
+  return text.split(char).length - 1;
+}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 
-import { count, greet, repeat, shout, shoutAll, truncate, wrap } from "./greet.ts";
+import { count, greet, repeat, reverse, shout, shoutAll, truncate, wrap } from "./greet.ts";
 
 it("greets by name", () => {
   assert.equal(greet("Ada"), "Hello, Ada");
@@ -29,6 +29,14 @@ it("leaves text that fits unchanged", () => {
 
 it("truncates longer text with an ellipsis", () => {
   assert.equal(truncate("hello world", 6), "hello…");
+});
+
+it("reverses the text", () => {
+  assert.equal(reverse("abc"), "cba");
+});
+
+it("reverses empty text as an empty string", () => {
+  assert.equal(reverse(""), "");
 });
 
 it("wraps text at spaces", () => {

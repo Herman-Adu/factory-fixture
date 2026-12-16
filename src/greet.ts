@@ -21,6 +21,11 @@ export function truncate(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
+/** Returns the characters of `text` in reverse order. */
+export function reverse(text: string): string {
+  return [...text].reverse().join("");
+}
+
 /** Breaks `text` at spaces into lines of at most `width`, collapsing runs of spaces; a longer word keeps its own line. */
 export function wrap(text: string, width: number): string {
   const lines: string[] = [];

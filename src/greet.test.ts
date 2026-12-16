@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 
-import { greet, repeat, shout, shoutAll, truncate } from "./greet.ts";
+import { greet, repeat, shout, shoutAll, truncate, wrap } from "./greet.ts";
 
 it("greets by name", () => {
   assert.equal(greet("Ada"), "Hello, Ada");
@@ -29,4 +29,22 @@ it("leaves text that fits unchanged", () => {
 
 it("truncates longer text with an ellipsis", () => {
   assert.equal(truncate("hello world", 6), "hello…");
+});
+
+it("wraps text at spaces", () => {
+  assert.equal(wrap("aa bb cc", 5), "aa bb\ncc");
+});
+
+it("keeps a word longer than the width whole on its own line", () => {
+  assert.equal(wrap("abcdefgh ij", 4), "abcdefgh\nij");
+  assert.equal(wrap("ij abcdefgh kl", 4), "ij\nabcdefgh\nkl");
+});
+
+it("collapses runs of spaces when wrapping", () => {
+  assert.equal(wrap("a    b", 10), "a b");
+  assert.equal(wrap("  a  b  ", 3), "a b");
+});
+
+it("wraps empty text as an empty string", () => {
+  assert.equal(wrap("", 5), "");
 });

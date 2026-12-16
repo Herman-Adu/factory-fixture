@@ -15,3 +15,8 @@ export function shoutAll(names: string[]): string[] {
 export function repeat(text: string, times: number): string {
   return Array(times).fill(text).join(" ");
 }
+
+/** Returns `text` unchanged when it fits in `max` characters, otherwise cuts it to `max - 1` plus `…`. */
+export function truncate(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+}

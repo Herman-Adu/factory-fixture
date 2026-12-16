@@ -3,7 +3,7 @@
   "queueLabel": "ready-for-agent",
   "concurrency": 2,
   "maxRounds": 2,
-  "autoMerge": false,
+  "autoMerge": true,
   "surfaces": ["contract", "ui", "strapi-schema", "strapi-content", "security", "content", "infra", "docs"],
   "exclusiveSurfaces": ["strapi-schema"],
   "riskFloor": { "security": "high", "strapi-schema": "high", "infra": "high", "contract": "medium" },

@@ -116,7 +116,31 @@ export function postComment(repo: string, n: number, body: string, cwd?: string)
   api(["-X", "POST", `repos/${repo}/issues/${n}/comments`, "-f", `body=${body}`], cwd);
 }
 
+/** Opens an issue with its labels and returns its number. Create-only, like `postComment`. */
+export function createIssue(repo: string, title: string, body: string, labels: string[], cwd?: string): number {
+  const r = api(["-X", "POST", `repos/${repo}/issues`, "-f", `title=${title}`, "-f", `body=${body}`, ...labels.flatMap((l) => ["-f", `labels[]=${l}`])], cwd) as Raw;
+  const n = Number(r["number"]);
+  if (!Number.isInteger(n) || n <= 0) throw new Error("GitHub did not return the new issue's number");
+  return n;
+}
+
 export function repoOf(cwd?: string): string {
   const r = api(["repos/{owner}/{repo}"], cwd) as Raw;
   return String(r["full_name"]);
+}
+
+/**
+ * Takes a PR out of draft. REST has no endpoint for it (PATCH pulls/{n} ignores `draft`), so this is the one
+ * GraphQL call, the same one `worktree.mjs finish` makes. Already ready is not an error.
+ */
+export function markPrReady(repo: string, pr: number, cwd?: string): void {
+  const p = api([`repos/${repo}/pulls/${pr}`], cwd) as Raw;
+  if (p["draft"] !== true) return;
+  api(["graphql", "-f", `query=mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}`, "-f", `id=${String(p["node_id"])}`], cwd);
+}
+
+/** Merges through the REST API, only if the head is still `sha`: GitHub answers 409 when it moved. */
+export function mergePr(repo: string, pr: number, method: "squash" | "merge" | "rebase", sha: string, cwd?: string): void {
+  const r = api(["-X", "PUT", `repos/${repo}/pulls/${pr}/merge`, "-f", `merge_method=${method}`, "-f", `sha=${sha}`], cwd) as Raw | null;
+  if (r?.["merged"] !== true) throw new Error(`GitHub did not merge PR #${pr}: ${String(r?.["message"] ?? "no answer")}`);
 }

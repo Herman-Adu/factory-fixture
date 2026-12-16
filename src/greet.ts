@@ -10,3 +10,8 @@ export function shout(name: string): string {
 export function shoutAll(names: string[]): string[] {
   return names.map(shout);
 }
+
+/** Repeats `text` `times` times, joined by a single space. */
+export function repeat(text: string, times: number): string {
+  return Array(times).fill(text).join(" ");
+}

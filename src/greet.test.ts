@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 
-import { count, greet, repeat, reverse, shout, shoutAll, truncate, wrap } from "./greet.ts";
+import { count, exclaim, greet, repeat, reverse, shout, shoutAll, truncate, wrap } from "./greet.ts";
 
 it("greets by name", () => {
   assert.equal(greet("Ada"), "Hello, Ada");
@@ -63,4 +63,12 @@ it("counts the occurrences of a character", () => {
 
 it("counts an absent character as zero", () => {
   assert.equal(count("banana", "z"), 0);
+});
+
+it("exclaims the text", () => {
+  assert.equal(exclaim("hi"), "hi!");
+});
+
+it("exclaims empty text as an empty string", () => {
+  assert.equal(exclaim(""), "");
 });

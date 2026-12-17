@@ -39,6 +39,8 @@ import { runBuild } from "../src/build-run.ts";
 import { APPROVE_TIMEOUT_MS } from "../src/approve-launch.ts";
 import { runApprover } from "../src/approve-run.ts";
 import { runGate } from "../src/gate.ts";
+import { cleanupJob } from "../src/cleanup.ts";
+import { gitCleanupDeps } from "../src/cleanup-observe.ts";
 import { runMerge } from "../src/merge.ts";
 import { sleepSync, waitForChecks } from "../src/merge-checks.ts";
 import { pushBranch, syncBranch } from "../src/merge-observe.ts";
@@ -61,6 +63,9 @@ import { JobExists, createJob, jobExists, jobId, listJobs, loadChecks, loadConfi
 import { stubVerdict } from "../src/stubs.ts";
 
 class Usage extends Error {}
+
+/** The finished job's worktree and branches, removed; the problems for a person to finish. */
+const cleanupIssue = (root: string, issue: number): string[] => cleanupJob(issue, gitCleanupDeps(root));
 
 /** The branch and path for an issue, made by the repo's own worktree script, never by hand. */
 function makeWorktree(root: string, issue: number): WorktreeInfo {
@@ -239,6 +244,7 @@ async function main(argv: string[]): Promise<number> {
         return 3;
       }
       console.log(`build: STATUS ${r.status}, ${jobId(n)} is now ${r.stage}${r.costUsd === null ? "" : `, cost $${r.costUsd}`}`);
+      if (r.problem !== null) console.error(`warning, the move was recorded: ${r.problem}`); // the verdict is saved, so this is not a refusal
       if (r.refused !== null) {
         console.error(`not moved to gate: ${r.refused}`);
         return 3;
@@ -322,6 +328,8 @@ async function main(argv: string[]): Promise<number> {
         mergePr: (pr, method, sha) => gh.mergePr(repo, pr, method, sha, root),
         postComment: (pr, body) => gh.postComment(repo, pr, body, root),
         closeIssue: (issue) => gh.closeIssue(repo, issue, root),
+        cleanup: (issue) => cleanupIssue(root, issue),
+        sleep: sleepSync,
       }, now);
       if (!r.ok) {
         console.error(`merge refused, nothing changed: ${r.reason}`);
@@ -416,7 +424,9 @@ async function main(argv: string[]): Promise<number> {
       // /implement never closes tickets, so the spine does. That is what moves the frontier.
       gh.closeIssue(repo, n, root);
       console.log(`${jobId(n)}: merged, #${n} closed`);
-      return 0;
+      const left = cleanupIssue(root, n);
+      for (const p of left) console.error(`${p}; do it by hand`);
+      return left.length === 0 ? 0 : 1;
     }
 
     case "feedback": {
@@ -432,6 +442,7 @@ async function main(argv: string[]): Promise<number> {
       const r = rejectJob(root, n, fs.readFileSync(0, "utf8"), flag(args, "by") ?? operator(), config, {
         postComment: (body) => gh.postComment(repo, n, body, root),
         closePr: (pr) => gh.closePr(repo, pr, root),
+        cleanup: (issue) => cleanupIssue(root, issue),
       }, now);
       console.log(`${jobId(n)}: rejected`);
       for (const p of r.problems) console.error(`${p}; do it by hand`);

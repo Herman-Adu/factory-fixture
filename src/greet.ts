@@ -50,3 +50,9 @@ export function count(text: string, char: string): number {
 export function exclaim(text: string): string {
   return text ? `${text}!` : "";
 }
+
+/** Upper-cases the first character of `text` and leaves the rest unchanged. */
+export function capitalize(text: string): string {
+  const [first = ""] = text;
+  return first.toUpperCase() + text.slice(first.length);
+}

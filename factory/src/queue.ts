@@ -66,7 +66,10 @@ export const costOf = (j: Job): number => j.verdicts.reduce((sum, v) => sum + (v
 
 const money = (n: number) => `$${n.toFixed(2)}`;
 
-function duration(ms: number): string {
+/** Time worked on a job: start to finish, or to its last change while it is parked or running. One figure for `job summary` and the dashboard. */
+export const workedMs = (j: Job): number => Date.parse(j.timings.finishedAt ?? j.timings.updatedAt) - Date.parse(j.timings.startedAt);
+
+export function duration(ms: number): string {
   const m = Math.floor(ms / 60_000);
   if (m >= 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
   return m > 0 ? `${m}m` : `${Math.floor(ms / 1000)}s`;
@@ -79,7 +82,7 @@ export function summaryTable(jobs: Job[]): string {
     ["job", "issue", "stage", "round", "PR", "cost", "time"],
     ...jobs.map((j) => [
       jobId(j.issue), String(j.issue), j.stage, String(j.round), j.pr === null ? "-" : `#${j.pr}`, money(costOf(j)),
-      duration(Date.parse(j.timings.finishedAt ?? j.timings.updatedAt) - Date.parse(j.timings.startedAt)),
+      duration(workedMs(j)),
     ]),
   ];
   const width = rows[0]!.map((_, c) => Math.max(...rows.map((r) => (r[c] as string).length)));
@@ -175,9 +178,15 @@ export function planQueue(input: QueueInput): Row[] {
       else running.push(row("resume", issue.number, job, job.stage === "approve" && isApproved(job) ? `approved: run job merge (round ${job.round})` : `round ${job.round}`));
     }
   }
-  // A job whose issue was closed or unlabelled is not started, though it still holds its slot until it finishes.
+  // A job whose issue left the list is not started, though it still holds its slot until it finishes. The
+  // one exception: a person merged its PR, and `Closes #n` closed the issue with it. Only `job reconcile`
+  // can finish that job, so it is planned from the job, not from the issue.
   for (const job of input.jobs) {
-    if (!listed.has(job.issue) && isRunningStage(job.stage)) {
+    if (listed.has(job.issue)) continue;
+    const parkedOnPr = job.stage === "needs-human" || awaitsPersonToMerge(job, config);
+    if (parkedOnPr && job.pr !== null && input.prMerged(job)) {
+      reconcile.push(row("resume", job.issue, job, `PR #${job.pr} is merged: reconcile`));
+    } else if (isRunningStage(job.stage)) {
       other.push(row("skip", job.issue, job, `issue is closed or no longer labelled ${config.queueLabel}`));
     }
   }

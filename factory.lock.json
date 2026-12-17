@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "template": "Herman-Adu/adu-factory",
-  "sha": "d059eb26b2f23e32fbb3b237fb0fbb22700272de",
-  "installedAt": "2026-12-16T20:19:21.539Z",
+  "sha": "197e870bf87705b3b7f6dc030001c871e425bd0b",
+  "installedAt": "2026-12-17T16:26:25.377Z",
   "agents": {
     "README.md": "b43be59a95531dd3f3d7a93cb2c7ab19b0cdaa886c0e53fca6edc70cc8e66d97",
     "approver.agent.md": "74e881d5d5615947f8fb1e209df65bb1dd46ea7c2a0322b5fa249cbf31c80a58",
-    "builder.agent.md": "74b4b994838454a576de07850aba1d9e5700a7dc9e9f3d8cab6cb8b44f9774da",
+    "builder.agent.md": "ab2820187204192f14aa3ae954d9d08b197915a2099a727de778da6d367e248c",
     "intake.agent.md": "a17312f2b19565359d16aac78f5baf8a64fe70c1f928b8b57fedf1f637fdfd50",
     "reviewer-schema.agent.md": "fec915c0874f74431c785f55970550f814bd774be747eb339c2392ee81a2f004",
     "reviewer-security.agent.md": "f37ef7d6ac6224c47f1d22077d34147e0831d77762be261ef36465ce8c67fa4a",

@@ -8,6 +8,10 @@
 //   approve -> merging -> merged                    the path
 //   approve|merging -> needs-human                  a conflict, a failing gate, or a refused merge
 //   approve -> merged                               the PR was already merged: only record it
+//
+// One merge at a time per repository. A merge moves the base, so a second job that synced before it would be
+// behind and refused. `factory/jobs/merge.lock` is held from before the sync to after the merge; a second job
+// waits (bounded), then syncs against the base the first one left, and gates and checks that head.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -38,7 +42,15 @@ export interface MergeDeps {
   mergePr: (pr: number, method: Config["mergeMethod"], sha: string) => void;
   postComment: (pr: number, body: string) => void;
   closeIssue: (issue: number) => void;
+  /** Removes the job's worktree and branches once it is merged. Returns the problems, never throws. */
+  cleanup: (issue: number) => string[];
+  /** Blocks for `ms`. Injected so the wait for the repo-wide merge lock is testable with no waiting. */
+  sleep: (ms: number) => void;
 }
+
+/** How long a job waits for another job's merge, and how often it looks. A merge waits for checks, so minutes. */
+export const MERGE_LOCK_WAIT_MS = 30 * 60_000;
+export const MERGE_LOCK_POLL_MS = 5_000;
 
 export type MergeResult =
   | {
@@ -67,7 +79,18 @@ export function runMerge(root: string, issue: number, config: Config, deps: Merg
   const lockFile = path.join(jobDir, "merge.lock");
   const held = acquireLock(lockFile, now);
   if (held !== null) return { ok: false, reason: held };
+  const repoLock = path.join(root, "factory/jobs/merge.lock");
+  let repoHeld = false;
   try {
+    // Nothing is read or moved until this job has the repo's merge turn: its refusals and state are judged after the wait.
+    let waited = 0;
+    for (;;) {
+      const busy = acquireLock(repoLock, now);
+      if (busy === null) { repoHeld = true; break; }
+      if (waited >= MERGE_LOCK_WAIT_MS) return { ok: false, reason: `another job's merge still holds the repo merge lock after ${Math.round(waited / 60_000)} minutes: ${busy}` };
+      deps.sleep(MERGE_LOCK_POLL_MS);
+      waited += MERGE_LOCK_POLL_MS;
+    }
     let job = readJob(root, jobId(issue));
     const refused = mergeRefusal(job, config);
     if (refused !== null) return { ok: false, reason: refused };
@@ -93,6 +116,7 @@ export function runMerge(root: string, issue: number, config: Config, deps: Merg
         job = transition(job, "merged", config, "merge", now, { prMerged: true });
         writeJob(root, job);
         attempt(`could not close #${issue}`, () => deps.closeIssue(issue));
+        problems.push(...deps.cleanup(issue));
         return { ok: true, stage: job.stage, outcome: "already-merged", reason: null, problems };
       }
       return toHuman(`PR #${pr} is already merged but no passing pre-merge gate was recorded for it; check it, then run \`job reconcile ${issue}\``);
@@ -134,8 +158,10 @@ export function runMerge(root: string, issue: number, config: Config, deps: Merg
     job = transition(job, "merged", config, "merge", now, { prMerged: true });
     writeJob(root, job);
     attempt(`could not close #${issue}`, () => deps.closeIssue(issue));
+    problems.push(...deps.cleanup(issue));
     return { ok: true, stage: job.stage, outcome: "merged", reason: null, problems };
   } finally {
+    if (repoHeld) fs.rmSync(repoLock, { force: true });
     fs.rmSync(lockFile, { force: true });
   }
 }

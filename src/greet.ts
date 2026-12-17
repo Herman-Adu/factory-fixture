@@ -56,3 +56,8 @@ export function capitalize(text: string): string {
   const [first = ""] = text;
   return first.toUpperCase() + text.slice(first.length);
 }
+
+/** Lower-cases each name, keeping the order. */
+export function lowercaseAll(names: string[]): string[] {
+  return names.map((name) => name.toLowerCase());
+}

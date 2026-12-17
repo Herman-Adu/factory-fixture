@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 
-import { capitalize, count, exclaim, greet, repeat, reverse, shout, shoutAll, truncate, wrap } from "./greet.ts";
+import { capitalize, count, exclaim, greet, lowercaseAll, repeat, reverse, shout, shoutAll, truncate, wrap } from "./greet.ts";
 
 it("greets by name", () => {
   assert.equal(greet("Ada"), "Hello, Ada");
@@ -83,4 +83,12 @@ it("leaves the rest unchanged when capitalizing", () => {
 
 it("capitalizes empty text as an empty string", () => {
   assert.equal(capitalize(""), "");
+});
+
+it("lower-cases every name in order", () => {
+  assert.deepEqual(lowercaseAll(["Ada", "BO"]), ["ada", "bo"]);
+});
+
+it("lower-cases an empty list as an empty list", () => {
+  assert.deepEqual(lowercaseAll([]), []);
 });

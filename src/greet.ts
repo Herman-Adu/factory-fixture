@@ -45,3 +45,8 @@ export function wrap(text: string, width: number): string {
 export function count(text: string, char: string): number {
   return text.split(char).length - 1;
 }
+
+/** Adds a single `!` to the end of `text`; empty text stays empty. */
+export function exclaim(text: string): string {
+  return text ? `${text}!` : "";
+}

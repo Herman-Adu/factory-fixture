@@ -50,3 +50,8 @@ export function count(text: string, char: string): number {
 export function exclaim(text: string): string {
   return text ? `${text}!` : "";
 }
+
+/** Lower-cases each name, keeping the order. */
+export function lowercaseAll(names: string[]): string[] {
+  return names.map((name) => name.toLowerCase());
+}

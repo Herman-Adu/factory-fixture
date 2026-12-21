@@ -29,3 +29,10 @@ it, including after its code-review fixes.
   installed from the adu-factory template (`factory.lock.json`). Never edit
   them in place: `npm run skills:check` fails on drift. Upgrade by
   re-running the template's install.
+
+## Factory proof target
+
+This repo is the factory's end-to-end proof target. The runbook is
+`docs/e2e-proof.md` in `Herman-Adu/adu-factory`; the live state is the last
+comment on `Herman-Adu/adu-factory#99`. During a proof run the operator types
+only `/factory ...`.

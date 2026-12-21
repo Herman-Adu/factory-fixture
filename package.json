@@ -8,6 +8,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test \"src/*.test.ts\"",
     "skills:check": "node scripts/skills-vendor.mjs check",
+    "skills:pull": "node scripts/skills-vendor.mjs pull",
     "verify": "node scripts/verify.mjs"
   },
   "dependencies": {

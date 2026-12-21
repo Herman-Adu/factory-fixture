@@ -5,6 +5,7 @@
 //   node factory/bin/job.ts create <issue>              job in `queued` for an open, labelled issue; refuses when no slot is free
 //   node factory/bin/job.ts queue                        one line per issue: action issue job stage note (read-only)
 //   node factory/bin/job.ts show <issue>
+//   node factory/bin/job.ts report <issue>              one line, from job.json: the latest step, its verdict, the stage (read-only)
 //   node factory/bin/job.ts list
 //   node factory/bin/job.ts verdict <issue> <agent> <VERDICT> [--risk low|medium|high]
 //   node factory/bin/job.ts intake-record <issue> <run.json>   the intake agent's `claude -p` result: the spine decides
@@ -20,7 +21,7 @@
 //   node factory/bin/job.ts resume <issue>               what to do next, from files
 //   node factory/bin/job.ts reopen <issue> --reason "<text>" --by <name>   human only: rejected -> intake
 //   node factory/bin/job.ts feedback <issue> [--by who]   needs-human -> build; the text is on stdin
-//   node factory/bin/job.ts reject <issue> [--by who]      needs-info|needs-human -> rejected; the reason is on stdin, posted on the issue, the PR closed
+//   node factory/bin/job.ts reject <issue> [--by who]      needs-info|needs-human -> rejected; the reason is on stdin, posted on the issue, the PR closed, the queue and waiting labels removed; the issue stays open
 //   node factory/bin/job.ts answer <issue> [--by who]      needs-info: the answer is on stdin, posted on the issue; the queue then resumes the job
 //   node factory/bin/job.ts new-issue --surface <name>     a new feature: stdin is the title line, then the body; opens the issue labelled for the queue, prints its number
 //   node factory/bin/job.ts summary [<issue>...]           one table: job, issue, stage, round, PR, cost, time, and a total
@@ -55,6 +56,7 @@ import { postRecordedIntake, runIntake } from "../src/intake-run.ts";
 import { recordIntake } from "../src/intake-result.ts";
 import { answerJob, feedback, newIssue, rejectJob } from "../src/human.ts";
 import { costOf, createRefusals, formatRow, hasReply, planQueue, slotRefusal, summaryTable } from "../src/queue.ts";
+import { reportLine } from "../src/report.ts";
 import { route } from "../src/route.ts";
 import { Risk, Stage, Verdict } from "../src/schemas.ts";
 import { loadAgents } from "../src/agents.ts";
@@ -346,6 +348,10 @@ async function main(argv: string[]): Promise<number> {
       console.log(JSON.stringify(readJob(root, jobId(issueArg(args[0]))), null, 2));
       return 0;
 
+    case "report":
+      console.log(reportLine(readJob(root, jobId(issueArg(args[0])))));
+      return 0;
+
     case "list":
       for (const j of listJobs(root)) console.log(`${jobId(j.issue)}\t${j.stage}\tround ${j.round}\t${j.surface}\t${j.risk ?? "-"}\t${costOf(j).toFixed(2)}`);
       return 0;
@@ -443,6 +449,7 @@ async function main(argv: string[]): Promise<number> {
       const r = rejectJob(root, n, fs.readFileSync(0, "utf8"), flag(args, "by") ?? operator(), config, {
         postComment: (body) => gh.postComment(repo, n, body, root),
         closePr: (pr) => gh.closePr(repo, pr, root),
+        removeLabel: (label) => gh.removeLabel(repo, n, label, root),
         cleanup: (issue) => cleanupIssue(root, issue),
       }, now);
       console.log(`${jobId(n)}: rejected`);

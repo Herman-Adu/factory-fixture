@@ -14,6 +14,13 @@ it("renders a warn badge with its class and status role", () => {
   );
 });
 
+it("renders an error badge with its class and alert role", () => {
+  assert.equal(
+    renderBadge("Save failed", "error"),
+    '<span class="badge badge--error" role="alert">Save failed</span>',
+  );
+});
+
 it("escapes HTML in the label", () => {
   const label = `<b title="x">Tom & Jo's</b>`;
   const escaped = "&lt;b title=&quot;x&quot;&gt;Tom &amp; Jo&#39;s&lt;/b&gt;";
@@ -21,5 +28,9 @@ it("escapes HTML in the label", () => {
   assert.equal(
     renderBadge(label, "warn"),
     `<span class="badge badge--warn" role="status">${escaped}</span>`,
+  );
+  assert.equal(
+    renderBadge(label, "error"),
+    `<span class="badge badge--error" role="alert">${escaped}</span>`,
   );
 });

@@ -42,7 +42,7 @@ import { runApprover } from "../src/approve-run.ts";
 import { runGate } from "../src/gate.ts";
 import { cleanupJob } from "../src/cleanup.ts";
 import { gitCleanupDeps } from "../src/cleanup-observe.ts";
-import { runMerge } from "../src/merge.ts";
+import { mergeLine, reconcileJob, runMerge } from "../src/merge.ts";
 import { sleepSync, waitForChecks } from "../src/merge-checks.ts";
 import { pushBranch, syncBranch } from "../src/merge-observe.ts";
 import { REVIEW_TIMEOUT_MS } from "../src/review-launch.ts";
@@ -235,6 +235,7 @@ async function main(argv: string[]): Promise<number> {
           return p.error || p.status !== 0 ? null : p.stdout;
         },
         worktree: (issue) => makeWorktree(root, issue),
+        clock: () => new Date(),
         runClaude: (cargs, prompt, cwd) => {
           const p = spawnSync("claude", cargs, { cwd, input: prompt, encoding: "utf8", timeout: BUILD_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
           return p.error || p.status !== 0 ? null : p.stdout; // fail closed on a non-zero exit
@@ -262,6 +263,7 @@ async function main(argv: string[]): Promise<number> {
           return p.error || p.status !== 0 ? null : p.stdout;
         },
         worktree: (issue) => makeWorktree(root, issue),
+        clock: () => new Date(),
         diff: branchDiff,
         // Async, so the reviewers run side by side; a non-zero exit or a timeout fails closed.
         runClaude: (cargs, prompt, cwd) => new Promise((resolve) => {
@@ -293,6 +295,7 @@ async function main(argv: string[]): Promise<number> {
           return p.error || p.status !== 0 ? null : p.stdout;
         },
         worktree: (issue) => makeWorktree(root, issue),
+        clock: () => new Date(),
         runClaude: (cargs, prompt, cwd) => {
           const p = spawnSync("claude", cargs, { cwd, input: prompt, encoding: "utf8", timeout: APPROVE_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
           return p.error || p.status !== 0 ? null : p.stdout; // fail closed on a non-zero exit
@@ -319,7 +322,8 @@ async function main(argv: string[]): Promise<number> {
         // The checks come from the main checkout, never from the branch they judge.
         gate: (wt, round) => runGate({ checks, worktree: wt, protectedPaths: config.protectedPaths, base: loadWorktreeConfig(root).base, round, phase: "pre-merge" }),
         push: pushBranch,
-        isPrMerged: (pr) => gh.isPrMerged(repo, pr, root),
+        prMergedAt: (pr) => gh.prMergedAt(repo, pr, root),
+        clock: () => new Date(),
         markReady: (pr) => gh.markPrReady(repo, pr, root),
         awaitChecks: (base, sha) => waitForChecks({
           required: () => gh.requiredChecks(repo, base, root),
@@ -331,6 +335,7 @@ async function main(argv: string[]): Promise<number> {
         mergePr: (pr, method, sha) => gh.mergePr(repo, pr, method, sha, root),
         postComment: (pr, body) => gh.postComment(repo, pr, body, root),
         closeIssue: (issue) => gh.closeIssue(repo, issue, root),
+        removeLabel: (issue, label) => gh.removeLabel(repo, issue, label, root),
         cleanup: (issue) => cleanupIssue(root, issue),
         sleep: sleepSync,
       }, now);
@@ -339,7 +344,7 @@ async function main(argv: string[]): Promise<number> {
         return 3;
       }
       if (r.outcome === "needs-human") console.error(`${jobId(n)} is now needs-human: ${r.reason}`);
-      else console.log(`${jobId(n)}: ${r.stage}${r.outcome === "already-merged" ? " (the PR was already merged)" : `, #${n} closed`}`);
+      else console.log(mergeLine(n, r));
       for (const p of r.problems) console.error(`${p}; do it by hand`);
       return r.outcome === "needs-human" ? 3 : r.problems.length === 0 ? 0 : 1;
     }
@@ -384,7 +389,8 @@ async function main(argv: string[]): Promise<number> {
       const prFlag = flag(args, "pr");
       if (prFlag) job = { ...job, pr: Number(prFlag) };
       // The one fact the spine has to look up itself: has a human merged the PR?
-      const facts: Facts = to === "merged" && job.pr !== null ? { prMerged: gh.isPrMerged(gh.repoOf(root), job.pr, root) } : {};
+      const mergedAt = to === "merged" && job.pr !== null ? gh.prMergedAt(gh.repoOf(root), job.pr, root) : null;
+      const facts: Facts = mergedAt === null ? {} : { prMerged: true, mergedAt };
       if (job.stage === "build" && to === "gate") {
         const wt = flag(args, "worktree");
         if (!wt) throw new Usage("build -> gate needs --worktree <path>: the spine looks at the branch, the PR and the tree itself");
@@ -418,22 +424,16 @@ async function main(argv: string[]): Promise<number> {
 
     case "reconcile": {
       const n = issueArg(args[0]);
-      const job = readJob(root, jobId(n));
       const repo = gh.repoOf(root);
-      // Idempotent: if an earlier run wrote `merged` but the close failed, this retry
-      // must still close the issue, not trip over the terminal state.
-      if (job.stage !== "merged") {
-        const next = transition(job, "merged", config, "reconcile", now, {
-          prMerged: job.pr !== null && gh.isPrMerged(repo, job.pr, root),
-        });
-        writeJob(root, next);
-      }
-      // /implement never closes tickets, so the spine does. That is what moves the frontier.
-      gh.closeIssue(repo, n, root);
-      console.log(`${jobId(n)}: merged, #${n} closed`);
-      const left = cleanupIssue(root, n);
-      for (const p of left) console.error(`${p}; do it by hand`);
-      return left.length === 0 ? 0 : 1;
+      const r = reconcileJob(root, n, config, {
+        prMergedAt: (pr) => gh.prMergedAt(repo, pr, root),
+        closeIssue: (issue) => gh.closeIssue(repo, issue, root),
+        removeLabel: (issue, label) => gh.removeLabel(repo, issue, label, root),
+        cleanup: (issue) => cleanupIssue(root, issue),
+      }, now);
+      console.log(`${jobId(n)}: merged${r.closed ? `, #${n} closed` : ""}`);
+      for (const p of r.problems) console.error(`${p}; do it by hand`);
+      return r.problems.length === 0 ? 0 : 1;
     }
 
     case "feedback": {

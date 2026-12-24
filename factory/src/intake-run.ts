@@ -6,7 +6,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { loadAgents } from "./agents.ts";
+import { loadProjectAgents } from "./addenda.ts";
+import type { Clock } from "./clock.ts";
 import { postIntakeComment, type Posted } from "./intake-comment.ts";
 import { agentsJson, intakeArgs, intakePrompt, lastResult } from "./intake-launch.ts";
 import { launchStateOf, recordedIntake, recordIntake, writeAgentInput, type Decision, type IntakeResult } from "./intake-result.ts";
@@ -17,7 +18,7 @@ import type { Config, Stage, Verdict } from "./schemas.ts";
 import { transition } from "./stages.ts";
 import { jobId, readJob, writeJob } from "./store.ts";
 
-export interface IntakeRunDeps {
+export interface IntakeRunDeps extends Clock {
   /** `claude --version` stdout, or null when it cannot run. */
   readVersion: () => string | null;
   /** Runs `claude` with these args, the prompt on stdin; returns its stdout, or null when it could not run or timed out. */
@@ -36,7 +37,7 @@ export function runIntake(
   root: string, issue: IssueFacts, parentBody: string | null, config: Config, deps: IntakeRunDeps, now: Date,
 ): IntakeRunResult {
   const n = issue.number;
-  const agent = loadAgents(path.join(root, "factory/agents")).find((a) => a.name === "intake");
+  const agent = loadProjectAgents(root).find((a) => a.name === "intake");
   if (!agent) return { ok: false, reason: "no intake agent in factory/agents" };
 
   // One intake run per job at a time, from launch to the committed verdict. Exclusive create, so two
@@ -67,17 +68,19 @@ export function runIntake(
     let stdout: string | null = null;
     const gate = launchAgent({ readVersion: deps.readVersion, spawn: () => { stdout = deps.runClaude(args, intakePrompt(inputFile)); return { exitCode: 0 }; } });
     if (!gate.launched) return { ok: false, reason: gate.message };
+    // Read once: the verdict, the stage move and the comment marker share it. `now` is from before the agent ran and may be minutes old: it dates the lock, nothing else.
+    const returnedAt = deps.clock();
 
     const run = stdout === null ? { unreadable: "claude did not run to completion (spawn failure or timeout)" } : lastResult(stdout);
     // Verdict and stage are one write, and only for the round the agent was launched against.
-    const r = recordIntake(root, n, run, config, now, {
+    const r = recordIntake(root, n, run, config, returnedAt, {
       expect: launched,
-      move: (recorded, decision) => transition(recorded, NEXT[decision.verdict] ?? "intake", config, "intake", now),
+      move: (recorded, decision) => transition(recorded, NEXT[decision.verdict] ?? "intake", config, "intake", returnedAt),
     });
     if (!r.recorded) return { ok: false, reason: r.reason };
 
     // The verdict and stage are on the job; now post. A failed post cannot lose either.
-    const c = postIntakeComment(root, n, r.verdictIndex, r.decision, r.result, deps.postComment, now);
+    const c = postIntakeComment(root, n, r.verdictIndex, r.decision, r.result, deps.postComment, returnedAt);
     return { ok: true, decision: r.decision, result: r.result, stage: r.job.stage, commented: c.posted, why: c.posted ? null : c.why };
   } finally {
     fs.rmSync(work, { recursive: true, force: true });

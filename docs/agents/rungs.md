@@ -16,28 +16,81 @@ and paste its stdout verbatim as the last thing in the final message. Do not
 retype, reorder or "fix" it. A `Stop` hook (`.claude/settings.json`) refuses a
 station turn whose final message lacks the `Rungs for Issue` header.
 
+The hook waits while the station is waiting: with a subagent, workflow, shell
+or monitor still in the Stop input's `background_tasks` it allows the turn to end, and it
+checks the turn that runs after the task reports back. A finished task whose
+report is still on the transcript's queue counts as waiting too,
+if it was queued after the last typed prompt. The hook cannot tell a shell or
+monitor the station waits on from a dev server or log watch left running, so a
+leftover one skips the check. A teammate, cloud session, MCP task or scheduled
+wakeup is not waited for, since no station starts one. A report belongs to the
+station that launched the task, even after a prompt typed during the wait, unless
+that station had already printed its block.
+
 ## What the script reads
 
 | Rung | Ticked when |
 |---|---|
 | `start-work` | a worktree exists for the issue's branch |
-| `implement` | the branch is at least one commit ahead of `origin/<base>` |
+| `implement` | the branch is at least one commit ahead of `origin/<base>`, both `verify` and the review are on record for its head (see below), the worktree has no uncommitted changes, and it holds the PR head. In `copilot` mode an open PR ticks it instead. With commits ahead, an un-ticked rung names what is missing and how to record it |
 | `make-pr` | a PR exists for the branch (`(PR #<pr>)`); before that the placeholder `#<PR n>` stands |
 | `resolve-review-suggestions` | a PR exists, a review has landed on it, and zero review threads are unresolved (`(no threads)` or `(<n> resolved)`). Before any review it reads `(awaiting review)`; open threads name the blocker |
 | `finish-work` | the PR is merged and its worktree is gone |
 
+### The gate record
+
+`implement` is ticked on evidence that the gates cleared the worktree's current
+`HEAD`. The record (`scripts/worktree/record.mjs`) is a file in the worktree's own git
+dir, so it is never committed and goes when the worktree does. Each gate holds one sha,
+so a new commit un-ticks the rung until both gates are recorded again (two exceptions
+once a PR is open, below).
+
+| Gate | Recorded by | Not recorded when |
+|---|---|---|
+| verify | `npm run verify` itself, when every step passes | the tree has uncommitted changes, or `HEAD` moved during the run. Each run first drops the previous record, so a failing re-run un-ticks the rung |
+| review | `node scripts/worktree.mjs reviewed <head sha>`, run in the worktree by the agent once `/code-review`, and any repo-specific review skill `CLAUDE.md` names, has covered that commit and every finding is settled | the sha is not `HEAD`, or the tree has uncommitted changes |
+
+A fix commit made after a review is itself unreviewed: review it (the range since the
+reviewed commit is enough), then record the new head. The review half is the agent's word,
+since a review skill leaves nothing a script can check: never record a review that did
+not run. The one exemption is a verified template re-install:
+`node scripts/worktree.mjs reinstall` records it itself, when the range it checked is the
+whole branch.
+
+`node scripts/worktree.mjs cleared`, run in the worktree, prints what is on record for
+`HEAD` and exits `0` only when both are and the tree is clean. It says when the review half
+is the re-install exemption, which `make-pr` reports in the PR.
+
+In `copilot` mode an open PR keeps `implement` ticked: later commits belong to the
+resolve station, GitHub's `verify` check and the Copilot gate. In `local` mode no later review
+comes, so the rung un-ticks again until the new head is recorded, also when someone else
+pushed that head and the worktree lacks it. The exception, with a PR open, is a
+clean merge of the base, which `finish` makes itself: it adds no work of the branch's own
+and the PR's `verify` check runs on it.
+
+With `"review": "local"` in `worktree.config.json` there is no `resolve-review-suggestions` rung at all, so `← next:` goes from `make-pr` to `finish-work` (`docs/agents/copilot-review.md`).
+
 `← next:` marks the first unticked rung, and reads `none` once all are ticked. A merged PR ticks every rung before `finish-work`; with the worktree gone the script finds that PR by its branch name, so the block still prints after teardown. Thread state needs GraphQL; where that is blocked (cloud sessions) the rung reads `(review threads unreadable)` and stays unticked until the merge, failing closed.
 
-The flow: `make-pr` opens the PR as a draft and ends with `← next: resolve-review-suggestions` (awaiting review). The resolve station fixes threads, waits for the review of the new head, leaves the PR a draft, and with no thread left open hands to `finish-work`. If it stops without handing on, it says why. `finish-work` is one command, `node scripts/worktree.mjs finish <issue>`, which the owner can run in a terminal with no agent: it marks the PR ready, which starts the `verify` check on GitHub, waits for it and the review, then merges and tears down. It prints the rung block last, also when it refuses.
+The flow (`copilot` mode; in `local` mode `make-pr` ends with `← next: finish-work`): `make-pr` opens the PR as a draft and ends with `← next: resolve-review-suggestions` (awaiting review). The resolve station fixes threads, waits for the review of the new head, leaves the PR a draft, and with no thread left open hands to `finish-work`. If it stops without handing on, it says why. `finish-work` is one command, `node scripts/worktree.mjs finish <issue>`, which the owner can run in a terminal with no agent: it marks the PR ready, which starts the `verify` check on GitHub, waits for it and the review, then merges and tears down. It prints the rung block last, also when it refuses.
 
 ## Rules
 
 - **Numbers**: `start-work`, `implement` and `finish-work` take the ISSUE number;
   `resolve-review-suggestions` takes the PR number.
 - **Paths** are real: the worktree and the canonical root come from git, never a
-  bare skill name, a `cd`, or a branch switch.
-- Leading slashes are omitted on purpose: it is a format, not a command to run.
-- **After `finish-work`**: offer the next issue and give its `start-work #<m>`
-  rung, then end with the block for the issue just finished.
+  bare skill name or a branch switch.
+- Leading slashes are omitted on purpose: the station lines are a format, not
+  commands to run. The exceptions are the indented commands under an unticked
+  `finish-work`, two ways to run it, meant to be pasted:
+  under `terminal:`, `cd <root>; node scripts/worktree.mjs finish <issue>`;
+  under `Claude Code:`, `/finish-work <issue>`, in a session at the canonical root.
+  In `copilot` mode, while the PR is open and its head sha is known, a second
+  line under `terminal:` shows the waiver form with the live 40-char head sha.
+  Edit its `<reason>` placeholder before running it; `local` mode prints no
+  waiver line.
+- **After `finish-work`**: `finish` prints what is next
+  (`node scripts/worktree.mjs next`, see `docs/agents/issue-tracker.md`). Repeat
+  those lines, then end with the block for the issue just finished.
 - `implement` is vendored and cannot carry this itself; the `CLAUDE.md` line
   covers it, including after its code-review fixes.

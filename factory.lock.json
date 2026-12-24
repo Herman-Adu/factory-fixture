@@ -1,41 +1,45 @@
 {
   "schemaVersion": 1,
   "template": "Herman-Adu/adu-factory",
-  "sha": "467e4d2f8802fa45e531adcfd48474ec70ecb3fb",
-  "installedAt": "2026-12-21T20:17:51.374Z",
+  "sha": "f31a9bec05efdca130950b05b640022cd6e156fd",
+  "installedAt": "2026-12-24T12:44:24.841Z",
   "agents": {
-    "README.md": "b43be59a95531dd3f3d7a93cb2c7ab19b0cdaa886c0e53fca6edc70cc8e66d97",
-    "approver.agent.md": "74e881d5d5615947f8fb1e209df65bb1dd46ea7c2a0322b5fa249cbf31c80a58",
-    "builder.agent.md": "ab2820187204192f14aa3ae954d9d08b197915a2099a727de778da6d367e248c",
+    "README.md": "92331c62589efec6318901585f16dd03aa001edcc9a2b1c4fa32816e19499333",
+    "approver.agent.md": "34f9b2553db01f1c1c1b027931693751d5609bcede70eaa8117e9e1299557565",
+    "builder.agent.md": "35eccfcd87ec9bea5b03d96f1a613f1d57eea0ea6059c665ccecc2e43f9621f2",
     "intake.agent.md": "a17312f2b19565359d16aac78f5baf8a64fe70c1f928b8b57fedf1f637fdfd50",
-    "reviewer-schema.agent.md": "fec915c0874f74431c785f55970550f814bd774be747eb339c2392ee81a2f004",
-    "reviewer-security.agent.md": "f37ef7d6ac6224c47f1d22077d34147e0831d77762be261ef36465ce8c67fa4a",
-    "reviewer-spec.agent.md": "a2adc93646f82cc21e3fdf34f93170b82c525b4b75458a876ac4e0a61810ab7d",
-    "reviewer-standards.agent.md": "858a1a8f175e4c4d76f7c7c934fee3b211b2960cb9047ec404f578d00a1d17d9",
-    "reviewer-ui.agent.md": "fe5bc7308333a801ab47d69d3820fc43bfd46291120e7755f6f4f69f2d53e37e",
-    "reviewer-ux.agent.md": "cfc8873d48b43d98179e49ae1e22a7f7beb0fdab5eee6b512c1cc897ba98bd26"
+    "reviewer-schema.agent.md": "608a5a3193529a93937daf3e9e3a2480570bd4f7d833ecadf740d628e4d5ae54",
+    "reviewer-security.agent.md": "5c345c2545e931a0ec9ca3118342fb19f829c680f6ebc64848556b2a4f871ceb",
+    "reviewer-spec.agent.md": "e2d184756e375e1102d44685af8449f4ce06782d070439770609a3b0d6547e4e",
+    "reviewer-standards.agent.md": "7cf90a88c5dbb7d857f5142ef40fa095a0e7ae6c989995c71cb268a51bba2555",
+    "reviewer-ui.agent.md": "edc8e8ab27a87c5bb0e5f9891b7e2a7dc9221b6c89f70d73cba7ec9d67d4ecd9",
+    "reviewer-ux.agent.md": "408300db8951094f4f199790c6aa3e0696931122a04f177f75cfc149122c17c4"
   },
+  "addenda": {},
   "chain": {
-    "scripts/worktree.mjs": "5a5ca47797baf656231aa1a7bf296495add5bda22e7e1a4c21ac0c1375431123",
-    "scripts/verify.mjs": "06da9789c9fcfc7bd7b8cd142c6c926edceb04988e98f0b6011421e4afd4920e",
-    "scripts/rungs-stop-hook.mjs": "2550824b27bb1b4fbdb560961ddf4e973ca7bd3cf4dfb7b86c7b8bc0a668bb59",
+    "scripts/worktree.mjs": "0ccbb9e4c2899d3441154561ff4af44b7a71d6231b1c6728fe5e50b4cfc891ea",
+    "scripts/verify.mjs": "2df1a98ba3fe704563d0c2c4a008085411042382d381355b755775b190cffaa5",
+    "scripts/rungs-stop-hook.mjs": "87b19a6216e006da52f7d55943889a0075ab79845e1324b58aed25695e15b1af",
     "scripts/skills-vendor.mjs": "b125729483f197311f0106810cea3cf8f9b11e36f3c18a85c5471db631168e3c",
     "scripts/worktree/checks.mjs": "a5cc4d2ff8c610483b635fb2319160c8225c009cd1fff8ac84dc0a9065e9a760",
     "scripts/worktree/config.mjs": "37281d8c8ed3e97c1b50614ceb2cd5c404a4a908ce332bd82dab199404ed0c87",
-    "scripts/worktree/finish.mjs": "b956112842c01e1f7ff750afd4ca126c70ccec0caa2a2c1282bb2f9ceb6f033b",
+    "scripts/worktree/finish.mjs": "505ff0ffdf48aafb8bb636800b8b292ea0f17dc23ec7286848dcc0369cdeff04",
     "scripts/worktree/gate.mjs": "bb7f9c857402bbc4d0f8e41cb4407034ac43d3861e2e93760bdf1eeadeef52e3",
-    "scripts/worktree/lib.mjs": "cde3bc24ce560cb93349f7aed998ede33128da1650d9b1d63ce7e0776cd6365b",
+    "scripts/worktree/git.mjs": "2fe153c06eb581850030fc4b936423d5fbe618876f0df85e55a22c2edc04c864",
+    "scripts/worktree/lib.mjs": "3b10ecb47ac1ea1569464ce62e74ecd5f0c4dd3dd7c0e6f7a9aaceb39a0085e7",
+    "scripts/worktree/next.mjs": "66f9f389862540dacc95227b0ab1eed53fe37ee98aa2373146719359d50f0e14",
     "scripts/worktree/proc.mjs": "a6b366d21e098836f140e7c9f993c9f9f58adbc4eef9afa9a6ac59478f3e968f",
-    "scripts/worktree/range.mjs": "b6a2bd0a2a272fbc896fbc5b4e57ed744e2c749a8cbf4a4c66193d7dc0fb0e4b",
-    "scripts/worktree/reinstall.mjs": "63f58f2c4f85a8fe55853bbffac261c13817ccb313431941e23bb486f6cabee4",
-    "scripts/worktree/rungs.mjs": "6f6931ebe65c7b8fd554578a2002d573f61e83e8b020f9aed1705ea61e29fc2c",
-    "scripts/worktree/stophook.mjs": "e44a24a4eedf8768a93f09c31796d2fa0e239f14770c6e628008987042a64cf7",
-    "scripts/worktree/sweep.mjs": "607688dc7102ad988350eda242cef7dd95adfaa0248fa8e1c79304980a81d7cd",
+    "scripts/worktree/range.mjs": "22b8d8d927d66cd246653de32fc241821e422b77e94f88b6a308e3b1eb1c3dee",
+    "scripts/worktree/record.mjs": "6eac90afb8b16d55ed2e17a83218d0f430af14877c5b9aa44a5ff13c62536b15",
+    "scripts/worktree/reinstall.mjs": "9edf486d0dedeed4c283b7f9a5c2b7bdcde2ba41c250a308dd7b6fb00ea41cbd",
+    "scripts/worktree/rungs.mjs": "2924401b0ce40b91199dec9e4a415dcaa87f80c364e676453dd7121596cb6867",
+    "scripts/worktree/stophook.mjs": "c8fd0cf3335dde7a16698f1960128a12a562bf66a25c2b7324760ec8d78cad1b",
+    "scripts/worktree/sweep.mjs": "241234a227961a6a10afd894b95a01f28ed669266754317c5459c41d38518d49",
     "scripts/worktree/verify.mjs": "096c1d62f5e439a347d97dcd981aed4f1892f6dd0aa7fe3a813b09842f7acf44",
-    ".claude/skills/start-work/SKILL.md": "9936ea059da8bc8b3bb50f854a2cf122970e2dbf0d82c97a416ff92897e07e8f",
-    ".claude/skills/make-pr/SKILL.md": "d00dc5b46bca0c31db1d99afb4ddaec1d8f1ccde747356582789a347f953c02f",
-    ".claude/skills/resolve-review-suggestions/SKILL.md": "9551371e3ea47ffe0b24f3373290ff91e2276b681c96db3da65412c707e1db46",
-    ".claude/skills/finish-work/SKILL.md": "af5abbc0835fd955bba9fdaad550b64ac4ed8c5f7a1eed8a37123a57f145bb49",
+    ".claude/skills/start-work/SKILL.md": "e4d57cfb7211c5ea2ddcb33d05fbee63ae9f6e1327974a31fe5b61d591e32e48",
+    ".claude/skills/make-pr/SKILL.md": "b8b8cbaca86fa6d503219578f8152f43a58047e109bc1c29292cdc5335919747",
+    ".claude/skills/resolve-review-suggestions/SKILL.md": "e574e1e2e362bf4816d686dbe943f8f87fb196f49e5591ec6140e141705123ad",
+    ".claude/skills/finish-work/SKILL.md": "d64a6ec768fc427fc15cec7d42502b505e9e916d8dec9793d04d07b133b20dca",
     ".claude/skills/factory/SKILL.md": "6d328bff1a686a305a3d7e770ec7698a86aae8012ad8df5888e580832ff680ee",
     ".claude/skills/LICENSE.mattpocock-skills": "0e7ac423bf2c6e223b7c5b156f8cf72da49d748e56a1641402c31f22ad07dbb5",
     ".claude/skills/ask-matt/PHASE-BOUNDARIES.md": "a8aa20158609ef39e2b308b6ba0660c91066838d07a867202e63a7744a88a3ed",
@@ -118,5 +122,34 @@
     ".claude/skills/writing-for-agents/SKILL-MECHANICS.md": "c768e6307c7c10728c401c213f2c4ba71c542127eeb7ad2956aabd15a0fa0059",
     ".claude/skills/writing-for-agents/SKILL.md": "551adca942227b44192edba88acd4e8db911f0121ce58ad16944ccf6a896a74a",
     ".claude/skills/writing-for-agents/agents/openai.yaml": "eacb24b2a618cfb81dacb0416f4fdd75ddf3a8060f8ddb99aae1b1e301907e4b"
-  }
+  },
+  "starters": {
+    "docs/agents/copilot-review.md": {
+      "text": "32edc0e029e59929971922596f9df0f3e92585c34641f90961d5ebf87dfdbd12"
+    },
+    "docs/agents/domain.md": {
+      "text": "e1ecf58f7db446bf6875ec70777f4aece927e9c0bd2f51db940648aa828df8c5"
+    },
+    "docs/agents/issue-tracker.md": {
+      "text": "2b87bbaa340374fa52e8e0da4ffe4614f3ca053bb8b96f1d6376bbb33ec1ad6b"
+    },
+    "docs/agents/rungs.md": {
+      "text": "5f001abb3bd8146f6530eb72433e96ffdcfa52c574b8da50bf934dc3049f7165"
+    },
+    "docs/agents/triage-labels.md": {
+      "text": "1c15149f6dbd4ac7d0749a46c4b14e80467dea6d9c925c82d666e60b9c385af9"
+    },
+    "CLAUDE.md": {
+      "text": null,
+      "since": null,
+      "named": {
+        "file": "04d6a374185d9a61559c92d10decf57dcdd3f3c49baf219d333988e5401d6eb5",
+        "template": "fc3cc99abf8d903b6277f29df3dcc64b2bfbd529abf7b7aaa277ffe8d32b2537"
+      }
+    },
+    "AGENTS.md": {
+      "text": "19ae7bd292ff0b86772ddb58c36123dc70dce29302f31d37cffe2050ef4e8424"
+    }
+  },
+  "repo": "Herman-Adu/factory-fixture"
 }

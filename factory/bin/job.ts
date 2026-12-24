@@ -25,7 +25,7 @@
 //   node factory/bin/job.ts answer <issue> [--by who]      needs-info: the answer is on stdin, posted on the issue; the queue then resumes the job
 //   node factory/bin/job.ts new-issue --surface <name>     a new feature: stdin is the title line, then the body; opens the issue labelled for the queue, prints its number
 //   node factory/bin/job.ts summary [<issue>...]           one table: job, issue, stage, round, PR, cost, time, and a total
-//   node factory/bin/job.ts reconcile <issue>            human merged the PR: close the issue
+//   node factory/bin/job.ts reconcile <issue>            human merged the PR: record merged, close the issue, remove the queue label, the worktree and branches (a dirty worktree and its branch are kept)
 //
 // Exit codes: 0 ok, 1 error, 2 usage, 3 refused (illegal move / blocked ticket).
 import { spawn, spawnSync } from "node:child_process";
@@ -61,7 +61,7 @@ import { route } from "../src/route.ts";
 import { Risk, Stage, Verdict } from "../src/schemas.ts";
 import { loadAgents } from "../src/agents.ts";
 import { IllegalMove, recordVerdict, reopen, transition, type Facts } from "../src/stages.ts";
-import { JobExists, createJob, jobExists, jobId, listJobs, loadChecks, loadConfig, loadWorktreeConfig, mainRoot, newJob, nextAction, readJob, writeJob } from "../src/store.ts";
+import { JobExists, createJob, jobDir, jobExists, jobId, listJobs, loadChecks, loadConfig, loadWorktreeConfig, mainRoot, newJob, nextAction, readJob, writeJob } from "../src/store.ts";
 import { stubVerdict } from "../src/stubs.ts";
 
 class Usage extends Error {}
@@ -136,7 +136,7 @@ async function main(argv: string[]): Promise<number> {
         issues: gh.listQueued(repo, config.queueLabel, root),
         jobs, config, roles: agentRoles(root),
         replied: (job) => hasReply(job, gh.getIssue(repo, job.issue, root).comments),
-        prMerged: (job) => job.pr !== null && gh.isPrMerged(repo, job.pr, root),
+        prMerged: (job) => job.pr !== null && gh.prMergedAt(repo, job.pr, root) !== null,
       });
       for (const r of rows) console.log(formatRow(r));
       return 0;
@@ -208,6 +208,7 @@ async function main(argv: string[]): Promise<number> {
           return p.error || p.status !== 0 ? null : p.stdout; // fail closed on a non-zero exit
         },
         postComment: (body) => gh.postComment(repo, n, body, root),
+        clock: () => new Date(),
       }, now);
       if (!r.ok) {
         console.error(`intake run refused, nothing recorded: ${r.reason}`);
@@ -320,7 +321,7 @@ async function main(argv: string[]): Promise<number> {
         worktree: (issue) => makeWorktree(root, issue),
         sync: syncBranch,
         // The checks come from the main checkout, never from the branch they judge.
-        gate: (wt, round) => runGate({ checks, worktree: wt, protectedPaths: config.protectedPaths, base: loadWorktreeConfig(root).base, round, phase: "pre-merge" }),
+        gate: (wt, round) => runGate({ checks, worktree: wt, jobDir: jobDir(root, jobId(n)), protectedPaths: config.protectedPaths, base: loadWorktreeConfig(root).base, round, phase: "pre-merge" }),
         push: pushBranch,
         prMergedAt: (pr) => gh.prMergedAt(repo, pr, root),
         clock: () => new Date(),

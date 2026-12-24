@@ -4,7 +4,7 @@
 // The rules: refuse on anything unreadable or unknown, never merge on a guess, never force. Every
 // wait has a deadline. A refusal is a `Stop`: what is wrong, and what to run next.
 
-import { branchPr, finishedPr, issueBranch } from "./lib.mjs";
+import { branchPr, failure, finishedPr, issueBranch } from "./lib.mjs";
 import { verdictTag } from "./gate.mjs";
 
 export const POLL_MS = 30_000;
@@ -20,7 +20,6 @@ export class Stop extends Error {
 }
 
 const short = (sha) => String(sha).slice(0, 7);
-const failure = (e) => String(e?.stderr ?? e?.message ?? e).trim().split("\n")[0];
 
 /**
  * Poll `probe` until it is done, every POLL_MS, for at most `limit` ms. The probe returns
@@ -116,15 +115,30 @@ export async function finish(issue, env, { waiver } = {}) {
     return teardown(env, { issue, branch, tree, pr, mergeSha: pr.merge_commit_sha, cleared: sha });
   }
 
+  // What to run after a fix: push and re-run, by way of /resolve-review-suggestions only when a thread is open.
+  // Threads that cannot be read never replace the refusal being raised: the hint says so instead.
+  // In copilot mode a new head can need the review gate again; say so now, not after a CI run.
+  const headGate = env.review === "local" ? "" : " (a new head needs a Copilot review or an owner waiver, unless only review-fix commits or base merges follow a reviewed one: docs/agents/copilot-review.md)";
+  const resolveThreads = `/resolve-review-suggestions ${pr.number}`;
+  const afterPush = (fix) => {
+    let station;
+    try {
+      station = env.openThreads(pr.number) > 0 ? `, ${resolveThreads}` : "";
+    } catch {
+      station = `, ${resolveThreads} if a review thread is open (they could not be read)`;
+    }
+    return `${fix}${headGate}${station}, then ${again}`;
+  };
+
   // 3. Refuse, cheaply, before a CI run starts: the worktree holds nothing the PR lacks and no thread is open.
-  if (env.dirty(tree.path)) throw new Stop(`${tree.path} has uncommitted or untracked files`, `commit and push them, /resolve-review-suggestions ${pr.number}, then ${again}`);
+  if (env.dirty(tree.path)) throw new Stop(`${tree.path} has uncommitted or untracked files`, afterPush("commit and push them"));
   try {
     env.pull(tree.path);
   } catch (e) {
     throw new Stop(`could not fast-forward ${tree.path}: ${failure(e)}`, `bring ${branch} in line with the PR, then ${again}`);
   }
   const local = env.head(tree.path);
-  if (local !== sha) throw new Stop(`${tree.path} is at ${short(local)} but the PR head is ${short(sha)}: unpushed or diverged commits`, `push or discard them, /resolve-review-suggestions ${pr.number}, then ${again}`);
+  if (local !== sha) throw new Stop(`${tree.path} is at ${short(local)} but the PR head is ${short(sha)}: unpushed or diverged commits`, afterPush("push or discard them"));
   const threadsOpen = (when) => {
     let open;
     try {
@@ -132,7 +146,7 @@ export async function finish(issue, env, { waiver } = {}) {
     } catch (e) {
       throw new Stop(`could not read the review threads (${failure(e)})`, `${again} from a session that can use GraphQL`);
     }
-    if (open > 0) throw new Stop(`${open} unresolved review thread${open === 1 ? "" : "s"}${when}`, `/resolve-review-suggestions ${pr.number}`);
+    if (open > 0) throw new Stop(`${open} unresolved review thread${open === 1 ? "" : "s"}${when}`, resolveThreads);
   };
   threadsOpen("");
   step("local", `clean, at PR head ${short(sha)}, no open threads`);
@@ -178,7 +192,7 @@ export async function finish(issue, env, { waiver } = {}) {
   }
   const ran = await waitFor(env, LIMITS.checks, () => {
     const v = env.checks(sha, seen);
-    if (v.state === "fail") throw new Stop(`${v.reason} on ${short(sha)}: a red check is a verdict`, `fix it in ${tree.path}, push, /resolve-review-suggestions ${pr.number}, then ${again}`);
+    if (v.state === "fail") throw new Stop(`${v.reason} on ${short(sha)}: a red check is a verdict`, afterPush(`fix it in ${tree.path}, push`));
     return v.state === "ok" ? { done: true, value: v.reason } : { done: false, note: v.reason };
   });
   if (!ran.done) {
@@ -260,4 +274,11 @@ async function teardown(env, { issue, branch, tree, pr, mergeSha, cleared }) {
   }
   const port = env.port();
   if (port) step("port", port.free ? `${port.number} is free` : `${port.number} is held, left running: ${port.detail}`);
+
+  // The PR is landed whatever this read does, so a failure here is a note, never a refusal.
+  try {
+    for (const line of env.next(issue)) log(line);
+  } catch (e) {
+    log(`next: could not read the next ticket (${failure(e)}); run: node scripts/worktree.mjs next`);
+  }
 }

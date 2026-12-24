@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { Role } from "./agents.ts";
+import { attempt } from "./attempt.ts";
 import { slotRefusal } from "./queue.ts";
 import type { Config, Job } from "./schemas.ts";
 import { IllegalMove, transition } from "./stages.ts";
@@ -11,6 +12,11 @@ import { jobDir, jobId, listJobs, readJob, writeJob } from "./store.ts";
 
 export const REJECTION_FILE = "rejection.md";
 const FEEDBACK = /^feedback-(\d+)\.md$/;
+
+/** What people said when sending this job back, oldest first. */
+export const personFeedback = (dir: string): string[] =>
+  fs.readdirSync(dir).flatMap((f) => { const k = FEEDBACK.exec(f)?.[1]; return k === undefined ? [] : [{ f, k: Number(k) }]; })
+    .sort((a, b) => a.k - b.k).map(({ f }) => path.join(dir, f));
 
 /** A note a person left on a job: who, when, and their words. */
 const note = (title: string, by: string, now: Date, text: string) => `# ${title}\n\nBy: ${by}\nAt: ${now.toISOString()}\n\n${text.trim()}\n`;
@@ -56,13 +62,10 @@ export function rejectJob(root: string, issue: number, reason: string, by: strin
   writeJob(root, job);
 
   const problems: string[] = [];
-  const attempt = (what: string, f: () => void) => {
-    try { f(); } catch (e) { problems.push(`${what}: ${e instanceof Error ? e.message : String(e)}`); }
-  };
-  attempt(`could not post the reason on #${issue}`, () => github.postComment(`Rejected by ${by}.\n\n${why}\n\nThis issue is left open: close it as not planned if it should not come back.`));
+  attempt(problems, `could not post the reason on #${issue}`, () => github.postComment(`Rejected by ${by}.\n\n${why}\n\nThis issue is left open: close it as not planned if it should not come back.`));
   const pr = job.pr;
-  if (pr !== null) attempt(`could not close PR #${pr}`, () => github.closePr(pr));
-  for (const label of [config.queueLabel, ...config.waitingLabels]) attempt(`could not remove the ${label} label from #${issue}`, () => github.removeLabel(label));
+  if (pr !== null) attempt(problems, `could not close PR #${pr}`, () => github.closePr(pr));
+  for (const label of [config.queueLabel, ...config.waitingLabels]) attempt(problems, `could not remove the ${label} label from #${issue}`, () => github.removeLabel(label));
   problems.push(...github.cleanup(issue));
   return { job, problems };
 }

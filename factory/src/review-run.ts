@@ -7,21 +7,24 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { loadAgents, type Agent } from "./agents.ts";
+import { loadProjectAgents } from "./addenda.ts";
+import type { Agent } from "./agents.ts";
 import { BUILD_FILE } from "./build.ts";
 import type { WorktreeInfo } from "./build-launch.ts";
+import type { Clock } from "./clock.ts";
+import { personFeedback } from "./human.ts";
 import { INPUT_FILE, saveRawResult } from "./intake-result.ts";
 import { agentsJson, lastResult } from "./intake-launch.ts";
 import { launchAgent } from "./launch.ts";
 import { acquireLock } from "./lock.ts";
-import { acceptReview, decideReview, lensOf, nextAfterReview, renderReview, reviewDir, reviewFile } from "./review.ts";
+import { DIFF_FILE, acceptReview, decideReview, earlierFile, earlierFindings, lensOf, nextAfterReview, renderEarlier, renderReview, reviewDir, reviewFile, type EarlierFinding } from "./review.ts";
 import { reviewArgs, reviewPrompt } from "./review-launch.ts";
 import { route } from "./route.ts";
 import type { Config, Job, Risk, Stage, Verdict } from "./schemas.ts";
 import { recordVerdict, transition, verdictOf } from "./stages.ts";
 import { jobId, readJob, writeJob } from "./store.ts";
 
-export interface ReviewRunDeps {
+export interface ReviewRunDeps extends Clock {
   readVersion: () => string | null;
   /** The worktree for this issue on its own branch. Throws when it cannot be had. */
   worktree: (issue: number) => WorktreeInfo;
@@ -29,8 +32,6 @@ export interface ReviewRunDeps {
   diff: (worktree: string, base: string) => string;
   /** Runs `claude` in `cwd` with the prompt on stdin; its stdout, or null when it could not run or timed out. */
   runClaude: (args: string[], prompt: string, cwd: string) => Promise<string | null>;
-  /** The time now, read after the agent returns: the run takes minutes, so the start time would stamp the verdict too early. Defaults to `now`. */
-  clock?: () => Date;
 }
 
 export interface ReviewOutcome {
@@ -68,7 +69,7 @@ export async function runReviews(root: string, issue: number, config: Config, de
 
     // Every routed reviewer must exist before any money is spent: a missing one is a refusal, never a skip.
     const routed = route(launched.surface, risk, config).reviewers;
-    const known = loadAgents(path.join(root, "factory/agents"));
+    const known = loadProjectAgents(root);
     const agents = new Map<string, Agent>();
     const missing: string[] = [];
     for (const name of routed) {
@@ -81,6 +82,14 @@ export async function runReviews(root: string, issue: number, config: Config, de
     const todo = routed.filter((name) => verdictOf(launched, name) === null);
     if (todo.length === 0) return { ok: false, reason: "every routed reviewer already has a verdict this round" };
 
+    // What each one must settle from its own earlier rounds, read from the job folder. Unreadable is a refusal: a finding must not be lost silently.
+    const earlier = new Map<string, EarlierFinding[]>();
+    for (const name of todo) {
+      try {
+        earlier.set(name, earlierFindings(launched, name, (file) => JSON.parse(fs.readFileSync(path.join(jobDir, file), "utf8")) as unknown));
+      } catch (e) { return { ok: false, reason: `cannot read an earlier review of ${name}: ${e instanceof Error ? e.message : String(e)}` }; }
+    }
+
     let wt: WorktreeInfo;
     try { wt = deps.worktree(issue); } catch (e) { return { ok: false, reason: `no worktree: ${e instanceof Error ? e.message : String(e)}` }; }
     let diff: string;
@@ -89,13 +98,14 @@ export async function runReviews(root: string, issue: number, config: Config, de
 
     const roundDir = path.join(jobDir, reviewDir(launched.round));
     fs.mkdirSync(roundDir, { recursive: true });
-    const diffFile = path.join(roundDir, "diff.patch");
+    const diffFile = path.join(roundDir, DIFF_FILE);
     fs.writeFileSync(diffFile, diff);
     const buildFile = path.join(jobDir, BUILD_FILE);
-    const prompt = reviewPrompt({
+    const shared = {
       issue, round: launched.round, risk, surface: launched.surface, worktree: wt.path, branch: wt.branch, base: wt.base,
       inputFile, diffFile, buildFile: fs.existsSync(buildFile) ? buildFile : null,
-    });
+      feedback: personFeedback(jobDir),
+    };
 
     // The version gate is checked once for the whole round: it decides whether any reviewer may start.
     const gate = launchAgent({ readVersion: deps.readVersion, spawn: () => ({ exitCode: 0 }) });
@@ -105,7 +115,16 @@ export async function runReviews(root: string, issue: number, config: Config, de
       const agent = agents.get(name) as Agent;
       const agentsFile = path.join(work, `${name}.agents.json`);
       fs.writeFileSync(agentsFile, agentsJson(agent, config, risk));
-      const stdout = await deps.runClaude(reviewArgs({ agent, agentsFile, jobDir }), prompt, wt.path);
+      const open = earlier.get(name) as EarlierFinding[];
+      const openFile = path.join(jobDir, earlierFile(launched.round, name));
+      if (open.length > 0) fs.writeFileSync(openFile, renderEarlier(open));
+      const last = launched.verdicts.findLast((v) => v.agent === name && v.round < launched.round && v.raw !== undefined);
+      const prompt = reviewPrompt({
+        ...shared,
+        previousReview: last === undefined ? null : path.join(jobDir, reviewFile(last.round, name)),
+        earlier: open.length === 0 ? null : { file: openFile, count: open.length },
+      });
+      const stdout = await deps.runClaude(reviewArgs({ agent, agentsFile, jobDir, earlierCount: open.length }), prompt, wt.path);
       return { name, run: stdout === null ? { unreadable: "claude did not run to completion (spawn failure or timeout)" } : lastResult(stdout) };
     }));
 
@@ -116,19 +135,20 @@ export async function runReviews(root: string, issue: number, config: Config, de
       return { ok: false, reason: "the job changed while the reviewers ran; these results are for an older state and were not recorded" };
     }
 
-    const at = deps.clock ? deps.clock() : now;
+    const at = deps.clock();
     const reviews: ReviewOutcome[] = [];
     const failed: { agent: string; reason: string }[] = [];
     for (const { name, run } of runs) {
       const rawFile = path.basename(saveRawResult(jobDir, run, `review-${lensOf(name)}`));
-      const accepted = acceptReview(run);
+      const open = earlier.get(name) as EarlierFinding[];
+      const accepted = acceptReview(run, open.length);
       if (!accepted.ok) { failed.push({ agent: name, reason: accepted.reason }); continue; }
-      const { verdict, override } = decideReview(accepted.review);
+      const { verdict, override } = decideReview(accepted.review, open);
       const cost = (run as Record<string, unknown>)["total_cost_usd"];
       const costUsd = typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
       job = recordVerdict(job, name, verdict, at, undefined, costUsd);
       job = { ...job, verdicts: job.verdicts.map((v, i, all) => (i === all.length - 1 ? { ...v, raw: rawFile } : v)) };
-      fs.writeFileSync(path.join(jobDir, reviewFile(job.round, name)), renderReview(name, accepted.review, verdict, override));
+      fs.writeFileSync(path.join(jobDir, reviewFile(job.round, name)), renderReview(name, accepted.review, verdict, override, open));
       reviews.push({ agent: name, verdict, costUsd: costUsd ?? null });
     }
 

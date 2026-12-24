@@ -5,11 +5,14 @@
 // changed file is compared with what the template, at the SHA the lock pins, would install.
 
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+
+import { gitRaw as git } from "./git.mjs";
+import { failure } from "./lib.mjs";
+import { snapshot } from "./record.mjs";
 
 export const TEMPLATE_REPO = "Herman-Adu/adu-factory";
 const LOCK = "factory.lock.json";
@@ -33,13 +36,15 @@ export function rangeRefusal(changed) {
 /**
  * Pure. @param changed {path, status: "A"|"M"|"D"}[] the range's files
  * @param shipped Map<path, text> what the template at the pinned SHA installs
+ * @param starters Set<path> those of them the project may edit, which install writes only while untouched, or never installed before
  * @param read (path) => text at the range's head, null if absent
  * @param before (path) => text at the range's base, null if absent
  * @param previous Map<path, sha256 | null> what the lock before the range said was installed;
- *   null for an agent file, whose hash is not of one file's text
+ *   null for an agent file, whose hash is not of one file's text, so its deletion is not checked;
+ *   "" for a starter with no text on record, which matches no file, so it is refused
  * @returns {{ reinstall: boolean, reason: string }}
  */
-export function reinstallVerdict({ changed, shipped, read, before, previous }) {
+export function reinstallVerdict({ changed, shipped, starters, read, before, previous }) {
   const no = rangeRefusal(changed);
   if (no) return { reinstall: false, reason: no };
   for (const { path: p, status } of changed) {
@@ -58,11 +63,15 @@ export function reinstallVerdict({ changed, shipped, read, before, previous }) {
     if (!shipped.has(p)) return { reinstall: false, reason: `${p} is not a file the template installs` };
     const got = read(p);
     if (got === null || lf(got) !== lf(shipped.get(p))) return { reinstall: false, reason: `${p} differs from the template at the pinned SHA` };
+    if (status === "A" && starters.has(p) && previous.has(p)) return { reinstall: false, reason: `${p} was deleted by the project, so install would have left it deleted` };
+    if (status === "M" && starters.has(p)) {
+      // Matching the template is not enough here: replacing the project's own edits is a change to review.
+      const was = before(p);
+      if (was === null || sha256(lf(was)) !== previous.get(p)) return { reinstall: false, reason: `${p} was not on record as untouched before the range, so replacing it needs a review` };
+    }
   }
   return { reinstall: true, reason: "every changed file matches the template at the pinned SHA" };
 }
-
-const git = (cwd, args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
 
 function* files(root, rel) {
   const dir = path.join(root, rel);
@@ -73,24 +82,40 @@ function* files(root, rel) {
   }
 }
 
-/** What the template checkout installs: owned chain files rendered, the copied directories as they are. */
-async function shippedBy(dir) {
-  const manifest = await import(pathToFileURL(path.join(dir, "factory/src/chain-manifest.mjs")).href);
-  const shipped = new Map();
-  for (const rel of COPIED_DIRS) for (const f of files(dir, rel)) shipped.set(f, fs.readFileSync(path.join(dir, f), "utf8"));
-  for (const f of manifest.chainFiles(dir)) if (f.kind === "owned") shipped.set(f.to, manifest.render(fs.readFileSync(path.join(dir, f.from))));
-  return shipped;
+/** The target's origin URL, or "" with none: install fills starters with the last install's name then, or a placeholder. */
+function originUrl(cwd) {
+  try {
+    return git(cwd, ["remote", "get-url", "origin"]);
+  } catch {
+    return "";
+  }
 }
 
-function previousLock(cwd, base) {
+/** What the template checkout installs: chain files rendered, the copied directories as they are. A config is the project's own, so it is not compared. */
+function shippedBy(dir, manifest, origin, lastRepo) {
+  const shipped = new Map();
+  for (const rel of COPIED_DIRS) for (const f of files(dir, rel)) shipped.set(f, fs.readFileSync(path.join(dir, f), "utf8"));
+  const starters = new Set();
+  const repo = manifest.starterRepo(manifest.repoOfRemote(origin), lastRepo);
+  for (const f of manifest.chainFiles(dir)) {
+    if (f.kind === "config") continue;
+    const bytes = fs.readFileSync(path.join(dir, f.from));
+    shipped.set(f.to, f.kind === "starter" ? manifest.render(bytes, repo) : manifest.render(bytes));
+    if (f.kind === "starter") starters.add(f.to);
+  }
+  return { shipped, starters };
+}
+
+/** What the lock at `base` records: each file it pins (hash, or null for an agent file), and the repo name starters were filled with. */
+function previousLock(cwd, base, manifest) {
   try {
     const lock = JSON.parse(git(cwd, ["show", `${base}:${LOCK}`]));
-    const previous = new Map();
-    for (const k of Object.keys(lock.agents ?? {})) previous.set(k.startsWith("factory/") ? k : `factory/agents/${k}`, null);
-    for (const [k, h] of Object.entries(lock.chain ?? {})) previous.set(k, h);
-    return previous;
+    const files = new Map();
+    for (const k of Object.keys(lock.agents ?? {})) files.set(k.startsWith("factory/") ? k : `factory/agents/${k}`, null);
+    for (const [k, h] of Object.entries(manifest.shippedBefore(lock))) files.set(k, h);
+    return { files, repo: lock.repo ?? null };
   } catch {
-    return new Map();
+    return { files: new Map(), repo: null };
   }
 }
 
@@ -107,7 +132,7 @@ export async function checkReinstall({ cwd, base, templateUrl = `https://github.
     if (!/^[0-9a-f]{40}$/.test(lock.sha ?? "")) return { reinstall: false, reason: `${LOCK} has no full pinned SHA` };
 
     // The verdict is for HEAD alone: pending edits would reach the PR unchecked.
-    if (git(cwd, ["status", "--porcelain"]).trim()) return { reinstall: false, reason: "the working tree has uncommitted changes; commit them, then check" };
+    if (!snapshot(cwd).clean) return { reinstall: false, reason: "the working tree has uncommitted changes; commit them, then check" };
 
     const changed = git(cwd, ["-c", "core.quotepath=false", "diff", "--raw", "--no-renames", `${base}...HEAD`])
       .split("\n").filter(Boolean)
@@ -127,14 +152,16 @@ export async function checkReinstall({ cwd, base, templateUrl = `https://github.
     git(tmp, ["-c", "core.symlinks=false", "checkout", "-q", "--detach", "FETCH_HEAD"]);
     if (git(tmp, ["rev-parse", "HEAD"]).trim() !== lock.sha) return { reinstall: false, reason: "the template fetched is not the pinned SHA" };
 
-    const shipped = await shippedBy(tmp);
     const read = (p) => { try { return git(cwd, ["show", `HEAD:${p}`]); } catch { return null; } };
     // `base...HEAD` diffs from the merge-base, so the pre-range contents are read there too.
     const fork = git(cwd, ["merge-base", base, "HEAD"]).trim();
+    const manifest = await import(pathToFileURL(path.join(tmp, "factory/src/chain-manifest.mjs")).href);
+    const last = previousLock(cwd, fork, manifest);
+    const { shipped, starters } = shippedBy(tmp, manifest, originUrl(cwd), last.repo);
     const before = (p) => { try { return git(cwd, ["show", `${fork}:${p}`]); } catch { return null; } };
-    return reinstallVerdict({ changed, shipped, read, before, previous: previousLock(cwd, fork) });
+    return reinstallVerdict({ changed, shipped, starters, read, before, previous: last.files });
   } catch (e) {
-    return { reinstall: false, reason: `could not check: ${String(e.message ?? e).split("\n")[0]}` };
+    return { reinstall: false, reason: `could not check: ${failure(e)}` };
   } finally {
     if (tmp) fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }

@@ -6,9 +6,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { loadAgents } from "./agents.ts";
+import { loadProjectAgents } from "./addenda.ts";
 import { BUILD_FILE, parseBuildMd, type BuildFacts } from "./build.ts";
 import { buildArgs, buildPrompt, feedbackFiles, type WorktreeInfo } from "./build-launch.ts";
+import type { Clock } from "./clock.ts";
+import { guardRecords } from "./guard.ts";
+import { personFeedback } from "./human.ts";
 import { INPUT_FILE, saveRawResult } from "./intake-result.ts";
 import { agentsJson, lastResult } from "./intake-launch.ts";
 import { launchAgent } from "./launch.ts";
@@ -17,7 +20,7 @@ import type { Config, Checks, Job } from "./schemas.ts";
 import { recordVerdict, refusal, transition } from "./stages.ts";
 import { jobId, readJob, writeJob } from "./store.ts";
 
-export interface BuildRunDeps {
+export interface BuildRunDeps extends Clock {
   readVersion: () => string | null;
   /** The worktree for this issue on its own branch, made by the repo's worktree script. Throws when it cannot be. */
   worktree: (issue: number) => WorktreeInfo;
@@ -25,8 +28,6 @@ export interface BuildRunDeps {
   runClaude: (args: string[], prompt: string, cwd: string) => string | null;
   /** What git and GitHub say about the branch right now, with `report` left for the caller to fill. */
   observe: (worktree: string, branch: string, issue: number) => Omit<BuildFacts, "report">;
-  /** The time now, read after the agent returns: the run takes minutes, so the start time would stamp the verdict too early. Defaults to `now`. */
-  clock?: () => Date;
 }
 
 export type BuildRunResult =
@@ -53,7 +54,7 @@ function archivePrevious(jobDir: string): void {
 }
 
 export function runBuild(root: string, issue: number, config: Config, checks: Checks, deps: BuildRunDeps, now: Date): BuildRunResult {
-  const agent = loadAgents(path.join(root, "factory/agents")).find((a) => a.name === "builder");
+  const agent = loadProjectAgents(root).find((a) => a.name === "builder");
   if (!agent) return { ok: false, reason: "no builder agent in factory/agents" };
   const jobDir = path.join(root, "factory/jobs", jobId(issue));
   if (!fs.existsSync(jobDir)) return { ok: false, reason: `no job folder ${jobDir}` };
@@ -71,20 +72,26 @@ export function runBuild(root: string, issue: number, config: Config, checks: Ch
     let wt: WorktreeInfo;
     try { wt = deps.worktree(issue); } catch (e) { return { ok: false, reason: `no worktree: ${e instanceof Error ? e.message : String(e)}` }; }
 
-    const feedback = feedbackFiles(jobDir, launched.round);
     const agentsFile = path.join(work, "agents.json");
     fs.writeFileSync(agentsFile, agentsJson(agent, config));
     const args = buildArgs({ agent, agentsFile, jobDir, branch: wt.branch, base: wt.base });
-    const prompt = buildPrompt({
-      issue, round: launched.round, worktree: wt.path, branch: wt.branch, base: wt.base, jobDir, inputFile,
-      reportFile: path.join(jobDir, BUILD_FILE), config, checks, feedback,
-    });
+    const restoreRecords = guardRecords(jobDir);
     let stdout: string | null = null;
-    const launch = launchAgent({ readVersion: deps.readVersion, spawn: () => { archivePrevious(jobDir); stdout = deps.runClaude(args, prompt, wt.path); return { exitCode: 0 }; } });
+    const launch = launchAgent({ readVersion: deps.readVersion, spawn: () => {
+      archivePrevious(jobDir); // before the prompt, which lists the report under its archived name
+      const prompt = buildPrompt({
+        issue, round: launched.round, worktree: wt.path, branch: wt.branch, base: wt.base, jobDir, inputFile,
+        reportFile: path.join(jobDir, BUILD_FILE), config, checks, feedback: feedbackFiles(jobDir, launched.round), personFeedback: personFeedback(jobDir),
+      });
+      stdout = deps.runClaude(args, prompt, wt.path);
+      return { exitCode: 0 };
+    } });
     if (!launch.launched) return { ok: false, reason: launch.message };
 
+    const touched = restoreRecords(); // first, so that nothing after it can fail and leave a forged record behind
     const run = stdout === null ? { unreadable: "claude did not run to completion (spawn failure or timeout)" } : lastResult(stdout);
     const rawFile = path.basename(saveRawResult(jobDir, run, "build"));
+    if (touched.length > 0) return { ok: false, reason: `the builder changed records that are not its own (${touched.join(", ")}); they were put back, and any version it wrote is kept as tampered-<n>-<name>` };
     const accepted = acceptBuildRun(run);
     if (!accepted.ok) return { ok: false, reason: accepted.reason };
 
@@ -98,7 +105,7 @@ export function runBuild(root: string, issue: number, config: Config, checks: Ch
     const report = fs.existsSync(reportFile) ? parseBuildMd(fs.readFileSync(reportFile, "utf8")) : null;
     if (report === null || !report.ok) return { ok: false, reason: report === null ? "the builder wrote no build.md" : report.reason };
 
-    const at = deps.clock ? deps.clock() : now;
+    const at = deps.clock();
     const cost = (run as Record<string, unknown>)["total_cost_usd"];
     const costUsd = typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
     // BLOCKED is recorded as ESCALATE: a person must decide. READY is PROCEED: the work moves on.

@@ -6,23 +6,26 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { loadAgents } from "./agents.ts";
+import { loadProjectAgents } from "./addenda.ts";
 import { acceptApproval, decideApproval, decisionFile, escalationComment, renderDecision } from "./approve.ts";
 import { approveArgs, approvePrompt } from "./approve-launch.ts";
+import { attempt } from "./attempt.ts";
 import { BUILD_FILE } from "./build.ts";
 import type { WorktreeInfo } from "./build-launch.ts";
+import type { Clock } from "./clock.ts";
 import { gateReport } from "./gate.ts";
+import { personFeedback } from "./human.ts";
 import { agentsJson, lastResult } from "./intake-launch.ts";
 import { INPUT_FILE, saveRawResult } from "./intake-result.ts";
 import { launchAgent } from "./launch.ts";
 import { acquireLock } from "./lock.ts";
-import { reviewDir, reviewFile } from "./review.ts";
+import { DIFF_FILE, reviewDir, reviewFile } from "./review.ts";
 import { route } from "./route.ts";
 import type { Config, Job, Stage, Verdict } from "./schemas.ts";
 import { recordVerdict, transition, verdictOf } from "./stages.ts";
 import { jobId, readJob, writeJob } from "./store.ts";
 
-export interface ApproveRunDeps {
+export interface ApproveRunDeps extends Clock {
   readVersion: () => string | null;
   /** The worktree for this issue on its own branch. Throws when it cannot be had. */
   worktree: (issue: number) => WorktreeInfo;
@@ -32,8 +35,6 @@ export interface ApproveRunDeps {
   markReady: (pr: number) => void;
   /** Comments on the PR. Throws when GitHub refuses. */
   postComment: (pr: number, body: string) => void;
-  /** The time now, read after the agent returns: the run takes minutes, so the start time would stamp the verdict too early. Defaults to `now`. */
-  clock?: () => Date;
 }
 
 export type ApproveRunResult =
@@ -48,7 +49,7 @@ export type ApproveRunResult =
   | { ok: false; reason: string };
 
 export function runApprover(root: string, issue: number, config: Config, deps: ApproveRunDeps, now: Date): ApproveRunResult {
-  const agent = loadAgents(path.join(root, "factory/agents")).find((a) => a.name === "approver" && a.role === "approver");
+  const agent = loadProjectAgents(root).find((a) => a.name === "approver" && a.role === "approver");
   if (!agent) return { ok: false, reason: "no approver agent in factory/agents" };
   const jobDir = path.join(root, "factory/jobs", jobId(issue));
   if (!fs.existsSync(jobDir)) return { ok: false, reason: `no job folder ${jobDir}` };
@@ -75,6 +76,10 @@ export function runApprover(root: string, issue: number, config: Config, deps: A
     const absent = reviewFiles.filter((f) => !fs.existsSync(f));
     if (absent.length > 0) return { ok: false, reason: `missing review files: ${absent.map((f) => path.relative(jobDir, f).replaceAll("\\", "/")).join(", ")}` };
 
+    // The approver judges the always-escalate list on what changed, so without the diff it cannot decide.
+    const diffFile = path.join(jobDir, reviewDir(launched.round), DIFF_FILE);
+    if (!fs.existsSync(diffFile)) return { ok: false, reason: `missing ${reviewDir(launched.round)}/${DIFF_FILE}: the review run writes the diff the approver reads` };
+
     let wt: WorktreeInfo;
     try { wt = deps.worktree(issue); } catch (e) { return { ok: false, reason: `no worktree: ${e instanceof Error ? e.message : String(e)}` }; }
 
@@ -87,7 +92,7 @@ export function runApprover(root: string, issue: number, config: Config, deps: A
     fs.writeFileSync(agentsFile, agentsJson(agent, config, risk));
     const prompt = approvePrompt({
       issue, round: launched.round, risk, surface: launched.surface, worktree: wt.path, branch: wt.branch, base: wt.base,
-      inputFile, gateFile, buildFile: fs.existsSync(buildFile) ? buildFile : null, reviewFiles,
+      inputFile, gateFile, diffFile, buildFile: fs.existsSync(buildFile) ? buildFile : null, reviewFiles, feedback: personFeedback(jobDir),
     });
 
     let stdout: string | null = null;
@@ -105,7 +110,7 @@ export function runApprover(root: string, issue: number, config: Config, deps: A
       return { ok: false, reason: "the job changed while the approver ran; this result is for an older state and was not recorded" };
     }
 
-    const at = deps.clock ? deps.clock() : now;
+    const at = deps.clock();
     const decision = decideApproval(accepted.approval);
     const cost = (run as Record<string, unknown>)["total_cost_usd"];
     const costUsd = typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
@@ -119,15 +124,12 @@ export function runApprover(root: string, issue: number, config: Config, deps: A
     // An ESCALATE hands the PR to a person. So does an APPROVE with autoMerge off: it is left ready for them to merge.
     // With autoMerge on, `job merge` readies it itself, after the gate has run once more.
     const problems: string[] = [];
-    const attempt = (what: string, f: () => void) => {
-      try { f(); } catch (e) { problems.push(`${what}: ${e instanceof Error ? e.message : String(e)}`); }
-    };
     const pr = job.pr;
     if (pr === null) {
       if (decision.verdict === "ESCALATE" || !config.autoMerge) problems.push("the job has no PR to mark ready or comment on");
     } else {
-      if (decision.verdict === "ESCALATE" || !config.autoMerge) attempt(`could not mark PR #${pr} ready`, () => deps.markReady(pr));
-      if (decision.verdict === "ESCALATE") attempt(`could not comment on PR #${pr}`, () => deps.postComment(pr, escalationComment(decision, issue)));
+      if (decision.verdict === "ESCALATE" || !config.autoMerge) attempt(problems, `could not mark PR #${pr} ready`, () => deps.markReady(pr));
+      if (decision.verdict === "ESCALATE") attempt(problems, `could not comment on PR #${pr}`, () => deps.postComment(pr, escalationComment(decision, issue)));
     }
     return { ok: true, verdict: decision.verdict, stage: job.stage, costUsd: costUsd ?? null, problems };
   } finally {

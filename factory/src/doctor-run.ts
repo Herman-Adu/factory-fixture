@@ -4,7 +4,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-import { repoOfRemote } from "./chain.ts";
+import { lstatOrNull } from "./agents.ts";
+import { repoOfRemote } from "./chain-manifest.mjs";
 import { runDoctor, type Finding, type Probe } from "./doctor.ts";
 import { loadConfig } from "./store.ts";
 
@@ -37,6 +38,8 @@ export function realProbe(target: string): Probe {
         return null;
       }
     },
+    // Only "absent" is an empty list: any other failure throws, so an unreadable directory is never "no files".
+    list: (rel) => (lstatOrNull(path.join(target, rel)) === null ? [] : fs.readdirSync(path.join(target, rel)).sort()),
     gh: (route) => ghGet(target, route),
     ignored: (rel) => {
       try {

@@ -51,6 +51,9 @@ export const JobSchema = z.object({
   // Allowed values are the project's, set in config.json, so this stays a slug here.
   surface: z.string().regex(/^[a-z][a-z-]*$/),
   risk: Risk.nullable(),
+  // Ordered by position (the order the moves were recorded), not by `at`: never sort it. `merged` takes
+  // the host's `merged_at` (#144), which can be earlier than the entry before it, and then
+  // `timings.updatedAt` moves backwards too. Every other entry's `at` is the factory's own clock.
   history: z.array(z.object({ stage: Stage, at: Iso, by: z.string(), reason: z.string().optional() })).min(1),
   gate: GateResult.nullable(),
   verdicts: z.array(
@@ -120,15 +123,32 @@ export const ConfigSchema = z.object({
 });
 export type Config = z.infer<typeof ConfigSchema>;
 
-/** factory.lock.json: written by bin/install. `agents` is the sha256 of each file in factory/agents. */
+/** One starter in the lock: where it stands against the template (the rule is in src/chain.ts). */
+export const StarterLockSchema = z.object({
+  /** Hash of the template text the file was last in line with; null if no install has it on record. */
+  text: z.string().nullable(),
+  /** The template commit of that text; absent while it is the lock's own `sha`. */
+  since: z.string().nullable().optional(),
+  /** Set once an install named the file as possibly stale: the hash of the file, and of the template's text, at that time. */
+  named: z.object({ file: z.string(), template: z.string() }).optional(),
+});
+export type StarterLock = z.infer<typeof StarterLockSchema>;
+
+/** factory.lock.json: written by bin/install (`bin/agent pin` rewrites `addenda` alone). `agents` is the sha256 of each file in factory/agents, `addenda` of each in factory/addenda. */
 export const FactoryLockSchema = z.object({
   schemaVersion: z.literal(1),
   template: z.string(),
   sha: z.string(),
   installedAt: z.string(),
   agents: z.record(z.string(), z.string()).optional(),
+  /** Absent in a lock from before addenda existed: read as none. */
+  addenda: z.record(z.string(), z.string()).optional(),
   /** The work chain's owned files, path to sha256: what a later install may safely remove. */
   chain: z.record(z.string(), z.string()).optional(),
+  /** The files the project may edit. Absent in an older lock. */
+  starters: z.record(z.string(), StarterLockSchema).optional(),
+  /** The `owner/name` starters were filled with, null for the placeholder. */
+  repo: z.string().nullable().optional(),
 });
 export type FactoryLock = z.infer<typeof FactoryLockSchema>;
 

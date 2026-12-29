@@ -1,3 +1,5 @@
 node_modules/
 factory/jobs/
 *.tsbuildinfo
+.dev-server.json
+.dev-server.log

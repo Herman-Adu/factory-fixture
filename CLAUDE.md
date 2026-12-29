@@ -2,14 +2,16 @@
 
 ## Work chain
 
-One issue, one worktree, one PR. The stations are user-invoked, in order:
+One issue, one worktree, one PR (a ticket labelled `no-diff` has neither:
+`docs/agents/rungs.md`). The stations are user-invoked, in order:
 `/start-work <n>`, `/implement <n> in <worktree path>`, `/make-pr`,
 `/resolve-review-suggestions <pr>`, then `/finish-work <n>` from the main
 checkout, never from inside the worktree it removes. The PR stays a draft until
-`finish-work` marks it ready, which starts the `verify` check on GitHub. It is
+`finish-work` marks it ready, which starts the checks on GitHub. It is
 `node scripts/worktree.mjs finish <n>`, which also runs from a plain terminal.
 Mechanics are `scripts/worktree.mjs`, configured by `worktree.config.json`;
-`npm run verify` runs the steps that file lists.
+`npm run verify` runs the steps that file lists. Where these rules or the station
+skills say `npm run`, use this repo's own package manager (`pnpm run`, `yarn run`).
 
 **Every station ends with the rung block** (`docs/agents/rungs.md`): each
 station runs in its own terminal and the user never returns to a finished one.

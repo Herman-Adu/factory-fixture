@@ -9,7 +9,7 @@ import path from "node:path";
 import { loadProjectAgents } from "./addenda.ts";
 import { acceptApproval, decideApproval, decisionFile, escalationComment, renderDecision } from "./approve.ts";
 import { approveArgs, approvePrompt } from "./approve-launch.ts";
-import { attempt } from "./attempt.ts";
+import { attempt, messageOf } from "./attempt.ts";
 import { BUILD_FILE } from "./build.ts";
 import type { WorktreeInfo } from "./build-launch.ts";
 import type { Clock } from "./clock.ts";
@@ -20,8 +20,8 @@ import { INPUT_FILE, saveRawResult } from "./intake-result.ts";
 import { launchAgent } from "./launch.ts";
 import { acquireLock } from "./lock.ts";
 import { DIFF_FILE, reviewDir, reviewFile } from "./review.ts";
-import { route } from "./route.ts";
-import type { Config, Job, Stage, Verdict } from "./schemas.ts";
+import { reviewersOf } from "./route.ts";
+import type { Job, JobConfig, Stage, Verdict } from "./schemas.ts";
 import { recordVerdict, transition, verdictOf } from "./stages.ts";
 import { jobId, readJob, writeJob } from "./store.ts";
 
@@ -48,7 +48,7 @@ export type ApproveRunResult =
     }
   | { ok: false; reason: string };
 
-export function runApprover(root: string, issue: number, config: Config, deps: ApproveRunDeps, now: Date): ApproveRunResult {
+export function runApprover(root: string, issue: number, config: JobConfig, deps: ApproveRunDeps, now: Date): ApproveRunResult {
   const agent = loadProjectAgents(root).find((a) => a.name === "approver" && a.role === "approver");
   if (!agent) return { ok: false, reason: "no approver agent in factory/agents" };
   const jobDir = path.join(root, "factory/jobs", jobId(issue));
@@ -72,7 +72,9 @@ export function runApprover(root: string, issue: number, config: Config, deps: A
     if (!fs.existsSync(inputFile)) return { ok: false, reason: `${inputFile} is missing: the ticket the approver reads is written by the intake run` };
 
     // Every routed lens must have a review on disk: the approver reads all of them, never a subset.
-    const reviewFiles = route(launched.surface, risk, config).reviewers.map((r) => path.join(jobDir, reviewFile(launched.round, r)));
+    const reviewers = reviewersOf(launched, config);
+    if (reviewers === null) return { ok: false, reason: "no reviewers are known for this round" };
+    const reviewFiles = reviewers.map((r) => path.join(jobDir, reviewFile(launched.round, r)));
     const absent = reviewFiles.filter((f) => !fs.existsSync(f));
     if (absent.length > 0) return { ok: false, reason: `missing review files: ${absent.map((f) => path.relative(jobDir, f).replaceAll("\\", "/")).join(", ")}` };
 
@@ -81,7 +83,7 @@ export function runApprover(root: string, issue: number, config: Config, deps: A
     if (!fs.existsSync(diffFile)) return { ok: false, reason: `missing ${reviewDir(launched.round)}/${DIFF_FILE}: the review run writes the diff the approver reads` };
 
     let wt: WorktreeInfo;
-    try { wt = deps.worktree(issue); } catch (e) { return { ok: false, reason: `no worktree: ${e instanceof Error ? e.message : String(e)}` }; }
+    try { wt = deps.worktree(issue); } catch (e) { return { ok: false, reason: `no worktree: ${messageOf(e)}` }; }
 
     const roundDir = path.join(jobDir, reviewDir(launched.round));
     fs.mkdirSync(roundDir, { recursive: true });
@@ -91,7 +93,7 @@ export function runApprover(root: string, issue: number, config: Config, deps: A
     const agentsFile = path.join(work, "agents.json");
     fs.writeFileSync(agentsFile, agentsJson(agent, config, risk));
     const prompt = approvePrompt({
-      issue, round: launched.round, risk, surface: launched.surface, worktree: wt.path, branch: wt.branch, base: wt.base,
+      issue, round: launched.round, risk, surfaces: launched.surfaces, worktree: wt.path, branch: wt.branch, base: wt.base,
       inputFile, gateFile, diffFile, buildFile: fs.existsSync(buildFile) ? buildFile : null, reviewFiles, feedback: personFeedback(jobDir),
     });
 

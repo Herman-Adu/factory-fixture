@@ -7,10 +7,11 @@
 // queue. The queue never hands out more `resume`/`new` rows than there are slots.
 import type { Role } from "./agents.ts";
 import { HEADER } from "./intake-comment.ts";
-import { bothLabelsProblem, surfaceOf, type IssueComment, type IssueFacts } from "./intake.ts";
-import type { Config, Job, Stage } from "./schemas.ts";
-import { isApproved, isTerminal, PARKED } from "./stages.ts";
+import { labelClash, type IssueComment, type IssueFacts } from "./intake.ts";
+import type { Job, JobConfig, Stage } from "./schemas.ts";
+import { autoMergeOff, isApproved, isTerminal, PARKED } from "./stages.ts";
 import { jobId } from "./store.ts";
+import { exclusiveAmong, labelledSurfaces, surfacesForIntake } from "./surfaces.ts";
 
 export type Action = "resume" | "new" | "hold" | "wait" | "skip";
 export interface Row {
@@ -26,9 +27,9 @@ export interface Row {
 const STAGE_ROLE: Partial<Record<Stage, Role>> = { queued: "intake", intake: "intake", build: "builder", review: "reviewer", approve: "approver" };
 
 /** Why a job cannot run right now with what this repo has, or null when it can. */
-export function blockedReason(job: Job, roles: ReadonlySet<Role>, config: Config): string | null {
+export function blockedReason(job: Job, roles: ReadonlySet<Role>, config: JobConfig): string | null {
   if (isTerminal(job.stage) || PARKED.includes(job.stage)) return null;
-  if (awaitsPersonToMerge(job, config)) return `merge PR #${job.pr}, then run job reconcile ${job.issue}`;
+  if (awaitsPersonToMerge(job, config)) return `merge PR #${job.pr}, then run job reconcile ${job.issue} (${autoMergeOff(config)})`;
   const role = STAGE_ROLE[job.stage];
   // An approved job has no approver left to run: with autoMerge on, `job merge` is its next step.
   if (role !== undefined && !roles.has(role) && !(job.stage === "approve" && isApproved(job))) {
@@ -38,18 +39,18 @@ export function blockedReason(job: Job, roles: ReadonlySet<Role>, config: Config
 }
 
 /** The approver approved and autoMerge is off: the PR is left ready, and only a person merges it. It holds no slot. */
-export const awaitsPersonToMerge = (job: Job, config: Config): boolean =>
+export const awaitsPersonToMerge = (job: Job, config: JobConfig): boolean =>
   job.stage === "approve" && job.pr !== null && !config.autoMerge && isApproved(job);
 
 /** Stages a job is worked in. Waiting for a person and finished are not. */
 const isRunningStage = (s: Stage) => !isTerminal(s) && !PARKED.includes(s);
 
 /** Jobs holding a slot: in a running stage, and able to run. */
-export const slotHolders = (jobs: Job[], roles: ReadonlySet<Role>, config: Config): Job[] =>
+export const slotHolders = (jobs: Job[], roles: ReadonlySet<Role>, config: JobConfig): Job[] =>
   jobs.filter((j) => isRunningStage(j.stage) && blockedReason(j, roles, config) === null);
 
 /** The refusal for a full house, shared by `job create` and the needs-info move. Null when a slot is free. */
-export function noSlot(holders: Job[], config: Config): string | null {
+export function noSlot(holders: Job[], config: JobConfig): string | null {
   return holders.length >= config.concurrency ? `concurrency ${config.concurrency} reached; running: ${holders.map((j) => jobId(j.issue)).join(", ")}` : null;
 }
 
@@ -57,7 +58,7 @@ export function noSlot(holders: Job[], config: Config): string | null {
 const TAKES_SLOT = new Set(["needs-info>intake", "needs-human>build", "rejected>intake"]);
 
 /** The refusal for a move that needs a free slot and has none, or null (no slot needed, or one is free). */
-export function slotRefusal(from: Stage, to: Stage, jobs: Job[], roles: ReadonlySet<Role>, config: Config): string | null {
+export function slotRefusal(from: Stage, to: Stage, jobs: Job[], roles: ReadonlySet<Role>, config: JobConfig): string | null {
   return TAKES_SLOT.has(`${from}>${to}`) ? noSlot(slotHolders(jobs, roles, config), config) : null;
 }
 
@@ -92,18 +93,15 @@ export function summaryTable(jobs: Job[]): string {
 }
 
 /** Why `job create` must refuse, one line each; empty means go. */
-export function createRefusals(issue: IssueFacts, config: Config, jobs: Job[], roles: ReadonlySet<Role>): string[] {
+export function createRefusals(issue: IssueFacts, config: JobConfig, jobs: Job[], roles: ReadonlySet<Role>): string[] {
   const out: string[] = [];
   if (issue.isPullRequest) out.push(`#${issue.number} is a pull request, not an issue`);
   if (issue.state !== "open") out.push(`#${issue.number} is ${issue.state}, not open`);
   if (!issue.labels.includes(config.queueLabel)) out.push(`#${issue.number} is not labelled ${config.queueLabel}`);
-  const both = bothLabelsProblem(issue.labels, config);
-  if (both !== null) out.push(`#${issue.number}: ${both}`);
-  const surfaces = issue.labels.filter((l) => l.startsWith("surface:"));
-  const surface = surfaces.length === 1 ? surfaceOf(surfaces) : null;
-  if (surface === null || !config.surfaces.includes(surface)) {
-    out.push(`needs exactly one valid surface:* label (one of ${config.surfaces.join(", ")}), found ${surfaces.length === 0 ? "none" : surfaces.join(", ")}`);
-  }
+  const clash = labelClash(issue.labels, config);
+  if (clash !== null) out.push(`#${issue.number}: ${clash}`);
+  const { problem } = labelledSurfaces(issue.labels, config);
+  if (problem !== null) out.push(problem);
   const full = noSlot(slotHolders(jobs, roles, config), config);
   if (full !== null) out.push(full);
   return out;
@@ -130,7 +128,7 @@ export interface QueueInput {
   /** Open issues carrying the queue label; pull requests already left out. */
   issues: QueueIssue[];
   jobs: Job[];
-  config: Config;
+  config: JobConfig;
   roles: ReadonlySet<Role>;
   /** Has the author answered this needs-info job's question? Only asked of needs-info jobs. */
   replied: (job: Job) => boolean;
@@ -146,23 +144,26 @@ export function planQueue(input: QueueInput): Row[] {
   const holders = slotHolders(input.jobs, roles, config);
 
   const running: Row[] = [];
-  const candidates: { row: Row; surface: string | null }[] = [];
+  const candidates: { row: Row; surfaces: string[] }[] = [];
   const other: Row[] = [];
   const reconcile: Row[] = [];
 
   for (const issue of [...input.issues].sort((a, b) => a.number - b.number)) {
     const job = byIssue.get(issue.number) ?? null;
     if (job === null) {
-      const both = bothLabelsProblem(issue.labels, config);
-      if (both !== null) {
-        other.push(row("skip", issue.number, null, both));
+      const clash = labelClash(issue.labels, config);
+      if (clash !== null) {
+        other.push(row("skip", issue.number, null, clash));
         continue;
       }
-      const s = surfaceOf(issue.labels);
-      candidates.push({ row: row("new", issue.number, null, issue.title), surface: s });
+      candidates.push({ row: row("new", issue.number, null, issue.title), surfaces: labelledSurfaces(issue.labels, config).surfaces });
     } else if (job.stage === "needs-info") {
-      if (input.replied(job)) candidates.push({ row: row("resume", issue.number, job, "author replied"), surface: job.surface });
-      else other.push(row("wait", issue.number, job, "waiting for the author"));
+      const { surfaces, problem } = surfacesForIntake(issue.labels, job, config);
+      if (input.replied(job)) {
+        // Intake would refuse these labels, and what the job is exclusive on cannot be told from them.
+        if (problem !== null) other.push(row("wait", issue.number, job, problem));
+        else candidates.push({ row: row("resume", issue.number, job, "author replied"), surfaces });
+      } else other.push(row("wait", issue.number, job, "waiting for the author"));
     } else if (job.stage === "needs-human") {
       if (job.pr !== null && input.prMerged(job)) reconcile.push(row("resume", issue.number, job, `PR #${job.pr} is merged: reconcile`));
       else other.push(row("wait", issue.number, job, job.pr === null ? "a person must decide" : `merge PR #${job.pr}, or run job feedback or job reject`));
@@ -198,17 +199,19 @@ export function planQueue(input: QueueInput): Row[] {
     if (used < config.concurrency) { rows.push(r); used++; }
     else rows.push({ ...r, action: "hold", note: `concurrency ${config.concurrency} reached` });
   }
-  const exclusive = new Set(holders.filter((j) => config.exclusiveSurfaces.includes(j.surface)).map((j) => j.surface));
+  const exclusive = new Set(holders.flatMap((j) => exclusiveAmong(j.surfaces, config)));
   used = Math.min(holders.length, config.concurrency);
   for (const c of candidates) {
-    if (c.surface !== null && exclusive.has(c.surface)) {
-      rows.push({ ...c.row, action: "hold", note: `surface ${c.surface} is exclusive and already running` });
+    const mine = exclusiveAmong(c.surfaces, config);
+    const taken = mine.find((s) => exclusive.has(s));
+    if (taken !== undefined) {
+      rows.push({ ...c.row, action: "hold", note: `surface ${taken} is exclusive and already running` });
     } else if (used >= config.concurrency) {
       rows.push({ ...c.row, action: "hold", note: `concurrency ${config.concurrency} reached` });
     } else {
       rows.push(c.row);
       used++;
-      if (c.surface !== null && config.exclusiveSurfaces.includes(c.surface)) exclusive.add(c.surface);
+      for (const s of mine) exclusive.add(s);
     }
   }
   return [...rows, ...reconcile, ...other];

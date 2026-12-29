@@ -47,7 +47,7 @@ once a PR is open, below).
 
 | Gate | Recorded by | Not recorded when |
 |---|---|---|
-| verify | `npm run verify` itself, when every step passes | the tree has uncommitted changes, or `HEAD` moved during the run. Each run first drops the previous record, so a failing re-run un-ticks the rung |
+| verify | `npm run verify` itself (`pnpm run` or `yarn run` in a repo that uses it), when every step passes | the tree has uncommitted changes, or `HEAD` moved during the run. Each run first drops the previous record, so a failing re-run un-ticks the rung |
 | review | `node scripts/worktree.mjs reviewed <head sha>`, run in the worktree by the agent once `/code-review`, and any repo-specific review skill `CLAUDE.md` names, has covered that commit and every finding is settled | the sha is not `HEAD`, or the tree has uncommitted changes |
 
 A fix commit made after a review is itself unreviewed: review it (the range since the
@@ -62,17 +62,45 @@ whole branch.
 is the re-install exemption, which `make-pr` reports in the PR.
 
 In `copilot` mode an open PR keeps `implement` ticked: later commits belong to the
-resolve station, GitHub's `verify` check and the Copilot gate. In `local` mode no later review
+resolve station, GitHub's required checks and the Copilot gate. In `local` mode no later review
 comes, so the rung un-ticks again until the new head is recorded, also when someone else
 pushed that head and the worktree lacks it. The exception, with a PR open, is a
 clean merge of the base, which `finish` makes itself: it adds no work of the branch's own
-and the PR's `verify` check runs on it.
+and the PR's checks run on it.
+
+In `local` mode `finish` and `gate` read the review half too, and count a clean merge of
+the base the same way. A head it does not cover is refused, by `finish` before it marks the
+PR ready, unless the owner waives it (`docs/agents/copilot-review.md`). Both fetch the PR
+head themselves; the rung does not, so it stays un-ticked until the worktree holds that head.
 
 With `"review": "local"` in `worktree.config.json` there is no `resolve-review-suggestions` rung at all, so `← next:` goes from `make-pr` to `finish-work` (`docs/agents/copilot-review.md`).
 
 `← next:` marks the first unticked rung, and reads `none` once all are ticked. A merged PR ticks every rung before `finish-work`; with the worktree gone the script finds that PR by its branch name, so the block still prints after teardown. Thread state needs GraphQL; where that is blocked (cloud sessions) the rung reads `(review threads unreadable)` and stays unticked until the merge, failing closed.
 
-The flow (`copilot` mode; in `local` mode `make-pr` ends with `← next: finish-work`): `make-pr` opens the PR as a draft and ends with `← next: resolve-review-suggestions` (awaiting review). The resolve station fixes threads, waits for the review of the new head, leaves the PR a draft, and with no thread left open hands to `finish-work`. If it stops without handing on, it says why. `finish-work` is one command, `node scripts/worktree.mjs finish <issue>`, which the owner can run in a terminal with no agent: it marks the PR ready, which starts the `verify` check on GitHub, waits for it and the review, then merges and tears down. It prints the rung block last, also when it refuses.
+The flow (`copilot` mode; in `local` mode `make-pr` ends with `← next: finish-work`): `make-pr` opens the PR as a draft and ends with `← next: resolve-review-suggestions` (awaiting review). The resolve station fixes threads, waits for the review of the new head, leaves the PR a draft, and with no thread left open hands to `finish-work`. If it stops without handing on, it says why. `finish-work` is one command, `node scripts/worktree.mjs finish <issue>`, which the owner can run in a terminal with no agent: it marks the PR ready, which starts the checks on GitHub, waits for them and the review, then merges and tears down. It prints the rung block last, also when it refuses.
+
+### A ticket with no diff
+
+A decision or research ticket changes nothing in the repo. Label it `no-diff` and the
+block has three rungs, read from the issue alone:
+
+| Rung | Ticked when |
+|---|---|
+| `start-work` | the issue has an assignee, or is closed |
+| `work` | the issue is closed: nothing else records that the work is done |
+| `close` | the issue is closed. Until then the command that closes it stands under `terminal:`; run it once the result is a comment on the issue |
+
+`start-work` claims such a ticket and stops, and `worktree.mjs create` refuses it (exit `3`).
+There is no `implement`, `make-pr` or `finish-work` for it.
+
+A branch of the issue that has commits `origin/<base>` lacks, or a worktree, is named in a
+`note:` under the rungs: either the ticket does have a diff, so take the label off and
+the usual rungs are back, or the branch is a leftover. The script reads the branches of this
+clone and asks `origin` for its own; when `origin` does not answer it says so
+on stderr and uses the ones last fetched.
+
+When the label cannot be read, the script says so on stderr, prints the usual rungs, and
+`create` goes on.
 
 ## Rules
 
@@ -81,14 +109,14 @@ The flow (`copilot` mode; in `local` mode `make-pr` ends with `← next: finish-
 - **Paths** are real: the worktree and the canonical root come from git, never a
   bare skill name or a branch switch.
 - Leading slashes are omitted on purpose: the station lines are a format, not
-  commands to run. The exceptions are the indented commands under an unticked
-  `finish-work`, two ways to run it, meant to be pasted:
+  commands to run. The exceptions are the indented commands: the one that closes a
+  `no-diff` ticket (above), and those under an unticked `finish-work`, two ways to run it, meant to be pasted:
   under `terminal:`, `cd <root>; node scripts/worktree.mjs finish <issue>`;
   under `Claude Code:`, `/finish-work <issue>`, in a session at the canonical root.
   In `copilot` mode, while the PR is open and its head sha is known, a second
   line under `terminal:` shows the waiver form with the live 40-char head sha.
   Edit its `<reason>` placeholder before running it; `local` mode prints no
-  waiver line.
+  waiver line here; `finish` prints that form when it refuses an unrecorded head.
 - **After `finish-work`**: `finish` prints what is next
   (`node scripts/worktree.mjs next`, see `docs/agents/issue-tracker.md`). Repeat
   those lines, then end with the block for the issue just finished.

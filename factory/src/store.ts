@@ -5,10 +5,11 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { readConfig, type ChainConfig } from "../../scripts/worktree/config.mjs";
 import { verdictOf } from "./stages.ts";
 import {
-  CONFIG_SCHEMA_VERSION, JOB_SCHEMA_VERSION, ChecksSchema, ConfigSchema, JobSchema, WorktreeConfigSchema,
-  type Checks, type Config, type Job, type WorktreeConfig,
+  CONFIG_SCHEMA_VERSION, JOB_SCHEMA_VERSION, ChecksSchema, ConfigSchema, JobSchema,
+  type Checks, type Config, type Job,
 } from "./schemas.ts";
 
 /** The main checkout, wherever the command runs from (a worktree included). */
@@ -23,10 +24,19 @@ export function mainRoot(from: string = process.cwd()): string {
 
 const readJson = (file: string): unknown => JSON.parse(fs.readFileSync(file, "utf8"));
 
-export const loadConfig = (root: string): Config => ConfigSchema.parse(readJson(path.join(root, "factory/config.json")));
+/**
+ * Protected in every repo, whatever its config.json lists: the worktree engine the factory runs and the config
+ * holding the commands it runs. They sit outside `factory/**`, and a config.json is never overwritten by install, so an
+ * older one does not list them. The starter does, because the intake agent reads that file itself.
+ */
+const ENGINE_PATHS = ["worktree.config.json", "scripts/worktree.mjs", "scripts/worktree/**"];
+
+export function loadConfig(root: string): Config {
+  const config = ConfigSchema.parse(readJson(path.join(root, "factory/config.json")));
+  return { ...config, protectedPaths: [...new Set([...config.protectedPaths, ...ENGINE_PATHS])] };
+}
 export const loadChecks = (root: string): Checks => ChecksSchema.parse(readJson(path.join(root, "factory/checks.json")));
-export const loadWorktreeConfig = (root: string): WorktreeConfig =>
-  WorktreeConfigSchema.parse(readJson(path.join(root, "factory/worktree.json")));
+export const loadWorktreeConfig = (root: string): ChainConfig => readConfig(path.join(root, "worktree.config.json"));
 
 /**
  * What is wrong with a project's existing config.json's version, or null. The file is the
@@ -60,13 +70,12 @@ export function readJob(root: string, id: string): Job {
   return JobSchema.parse(migrateJob(readJson(file)));
 }
 
-/** Versions 2 -> 3 -> 4 only added optional fields, so lifting an old job is just the version number. */
+/** Versions 2 -> 3 -> 4 only added optional fields. Version 5 made the one `surface` a list, and records each round's reviewers. */
 export function migrateJob(raw: unknown): unknown {
-  const v = raw !== null && typeof raw === "object" ? (raw as { schemaVersion?: unknown }).schemaVersion : undefined;
-  if (raw !== null && typeof raw === "object" && (v === 2 || v === 3)) {
-    return { ...raw, schemaVersion: JOB_SCHEMA_VERSION };
-  }
-  return raw;
+  if (raw === null || typeof raw !== "object") return raw;
+  const { surface, ...rest } = raw as { schemaVersion?: unknown; surface?: unknown };
+  if (rest.schemaVersion !== 2 && rest.schemaVersion !== 3 && rest.schemaVersion !== 4) return raw;
+  return { ...rest, schemaVersion: JOB_SCHEMA_VERSION, surfaces: [surface], routes: [] };
 }
 
 export function listJobs(root: string): Job[] {
@@ -159,10 +168,10 @@ function maybeCrash(stage: string): void {
   }
 }
 
-export function newJob(issue: number, surface: string, now: Date, by: string): Job {
+export function newJob(issue: number, surfaces: string[], now: Date, by: string): Job {
   const at = now.toISOString();
   return JobSchema.parse({
-    schemaVersion: JOB_SCHEMA_VERSION, issue, stage: "queued", round: 1, budgetStart: 1, surface, risk: null,
+    schemaVersion: JOB_SCHEMA_VERSION, issue, stage: "queued", round: 1, budgetStart: 1, surfaces, risk: null, routes: [],
     history: [{ stage: "queued", at, by }], gate: null, verdicts: [], pr: null,
     timings: { startedAt: at, updatedAt: at, finishedAt: null },
   });
@@ -179,7 +188,7 @@ export function nextAction(job: Job): string {
     case "review": return "run the routed reviewers";
     case "approve":
       switch (verdictOf(job, "approver")) {
-        case "APPROVE": return `approved: node factory/bin/job.ts merge ${job.issue} (autoMerge on), or merge the PR by hand and run job reconcile ${job.issue}`;
+        case "APPROVE": return `approved: node factory/bin/job.ts merge ${job.issue} (autoMerge on, with a check marked as the tests), or merge the PR by hand and run job reconcile ${job.issue}`;
         default: return `run the approver: node factory/bin/job.ts approve-run ${job.issue}`;
       }
     case "merging": return `re-run the pre-merge gate, then merge: node factory/bin/job.ts merge ${job.issue}`;

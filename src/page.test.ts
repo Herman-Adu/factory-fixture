@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 
-import { renderPage } from "./page.ts";
+import { renderPage, summarise } from "./page.ts";
 
 /** Reads the hex background and text colour from the CSS rule for `selector`. */
 function badgeColours(selector: string): { background: string; color: string } {
@@ -35,12 +35,29 @@ it("renders a whole document with a language, title, viewport and one heading", 
   assert.match(page, /<\/html>\n$/);
 });
 
-it("lists the three services with their badges", () => {
+it("says under the heading how many services are up", () => {
+  assert.match(renderPage(), /<\/h1>\s*<p>1 of 3 services is up<\/p>/);
+});
+
+it("works the count out from the services", () => {
+  const up = { status: "Up" } as const;
+  const slow = { status: "Slow" } as const;
+  const down = { status: "Down" } as const;
+  assert.equal(summarise([slow, down]), "0 of 2 services are up");
+  assert.equal(summarise([slow, up, down, down]), "1 of 4 services is up");
+  assert.equal(summarise([up, up, slow]), "2 of 3 services are up");
+});
+
+it("lists each service as closed details, with its name and badge as the summary", () => {
   const list = renderPage().match(/<ul[^>]*>(.*)<\/ul>/s)?.[1] ?? "";
-  assert.deepEqual(list.match(/<li>.*<\/li>/g), [
-    '<li><span>Website</span> <span class="badge">Up</span></li>',
-    '<li><span>Search</span> <span class="badge badge--warn" role="status">Slow</span></li>',
-    '<li><span>Payments</span> <span class="badge badge--error" role="alert">Down</span></li>',
+  const items = list.match(/<li>.*?<\/li>/gs)?.map((item) => item.replace(/\n\s*/g, ""));
+  assert.deepEqual(items, [
+    '<li><details><summary><span>Website</span> <span class="badge">Up</span></summary>' +
+      "<p>Pages load as usual.</p></details></li>",
+    '<li><details><summary><span>Search</span> <span class="badge badge--warn" role="status">Slow</span></summary>' +
+      "<p>Results can take up to ten seconds.</p></details></li>",
+    '<li><details><summary><span>Payments</span> <span class="badge badge--error" role="alert">Down</span></summary>' +
+      "<p>Card payments fail. Orders are kept and can be paid for later.</p></details></li>",
   ]);
 });
 

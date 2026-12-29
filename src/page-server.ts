@@ -5,8 +5,9 @@ import { renderPage } from "./page.ts";
 const port = Number(process.argv[2]);
 
 const server = createServer((request, response) => {
-  const path = request.url?.split("?")[0];
-  if (path !== "/") {
+  // `URL.parse` gives null for a malformed target, where `new URL` would throw and stop the server.
+  const url = URL.parse(`http://localhost${request.url}`);
+  if (url?.pathname !== "/") {
     response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     response.end("Not found\n");
     return;

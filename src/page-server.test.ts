@@ -43,6 +43,12 @@ it("answers / on the given port with the page as HTML", async () => {
   assert.equal(await response.text(), renderPage());
 });
 
+it("answers / with the page when the URL has a query", async () => {
+  const response = await fetch(`${origin}/?from=test`);
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), renderPage());
+});
+
 it("answers any other path with 404", async () => {
   for (const path of ["/other", "/index.html"]) {
     const response = await fetch(`${origin}${path}`);

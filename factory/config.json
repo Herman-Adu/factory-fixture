@@ -7,7 +7,8 @@
   "surfaces": ["contract", "ui", "strapi-schema", "strapi-content", "security", "content", "infra", "docs"],
   "exclusiveSurfaces": ["strapi-schema"],
   "riskFloor": { "security": "high", "strapi-schema": "high", "infra": "high", "contract": "medium" },
-  "protectedPaths": ["factory/**", ".github/**", ".claude/**", "src/frozen.test.ts"],
+  "protectedPaths": ["factory/**", ".github/**", ".claude/**", "worktree.config.json", "scripts/worktree.mjs", "scripts/worktree/**", "src/frozen.test.ts"],
+  "sandbox": { "template": "adu-factory-node26:v1", "allowHosts": [], "envFiles": [], "memory": "4g" },
   "models": {
     "intake": "strong",
     "builder": "strong",

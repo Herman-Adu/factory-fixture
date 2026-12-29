@@ -1,5 +1,5 @@
 // `job merge`: the only code that merges. Deterministic, no model. It runs only with the approver's APPROVE
-// and autoMerge on, brings the branch up to date with the base, runs the pre-merge gate again (another job
+// and autoMerge on with a check marked as the tests, brings the branch up to date with the base, runs the pre-merge gate again (another job
 // may have merged since the last pass), pushes the job's own branch, readies the PR and merges it through
 // the GitHub API. Anything that goes wrong moves the job to needs-human with the reason, on the job and on
 // the PR. It waits for the required checks first: they only start once the PR is ready. The git and GitHub
@@ -15,14 +15,15 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { attempt } from "./attempt.ts";
+import { attempt, messageOf } from "./attempt.ts";
+import type { MergeAnswer } from "../../scripts/worktree/merge-method.mjs";
 import type { WorktreeInfo } from "./build-launch.ts";
 import type { Clock } from "./clock.ts";
 import { gateLockFile, gateReport, writeGateReport } from "./gate.ts";
 import { acquireLock, releaseLock } from "./lock.ts";
 import type { ChecksResult } from "./merge-checks.ts";
-import type { Config, GateResult, Job, Stage } from "./schemas.ts";
-import { recordGate, refusal, transition, verdictOf } from "./stages.ts";
+import type { Config, GateResult, Job, JobConfig, Stage } from "./schemas.ts";
+import { autoMergeOff, recordGate, refusal, transition, verdictOf } from "./stages.ts";
 import { jobId, readJob, writeJob } from "./store.ts";
 
 export type SyncResult = { ok: true; head: string } | { ok: false; reason: string };
@@ -38,9 +39,14 @@ export interface MergeDeps extends Clock {
   push: (worktree: string, branch: string, base: string) => void;
   /** When the host merged the PR (its `merged_at`, ISO 8601), or null while it is not merged. */
   prMergedAt: (pr: number) => string | null;
-  markReady: (pr: number) => void;
-  /** Waits for the base branch's required checks on `sha` (bounded). `ok: false` carries why not. */
-  awaitChecks: (base: string, sha: string) => ChecksResult;
+  /** Takes the PR out of draft. False when it was ready already. */
+  markReady: (pr: number) => boolean;
+  /** Waits for the required checks on `sha` (bounded). `ok: false` carries why not. `fromDraft`: `markReady` has just readied the PR. */
+  awaitChecks: (of: { pr: number; base: string; sha: string; fromDraft: boolean }) => ChecksResult;
+  /** The longest `awaitChecks` takes. */
+  checksMs: number;
+  /** The repo's own answer for the PR with this head (engine.ts, `mergeMethodOf`), or null when only the config decides. Throws when it gives none. */
+  mergeMethod: (head: string) => MergeAnswer | null;
   /** Merges through the API, only if the PR head is still `sha`. Throws when GitHub refuses. */
   mergePr: (pr: number, method: Config["mergeMethod"], sha: string) => void;
   postComment: (pr: number, body: string) => void;
@@ -53,8 +59,8 @@ export interface MergeDeps extends Clock {
   sleep: (ms: number) => void;
 }
 
-/** How long a job waits for another job's merge, and how often it looks. A merge waits for checks, so minutes. */
-export const MERGE_LOCK_WAIT_MS = 30 * 60_000;
+/** How long a job waits for another job's merge, and how often it looks: the wait for checks, and time for the sync and the gate. */
+const MERGE_WORK_MS = 20 * 60_000;
 export const MERGE_LOCK_POLL_MS = 5_000;
 
 export type MergeResult =
@@ -72,10 +78,15 @@ export type MergeResult =
   | { ok: false; reason: string };
 
 /** The refusal when `job merge` may not start, or null. Nothing is moved, spent or pushed for a refusal. */
-export function mergeRefusal(job: Job, config: Config): string | null {
+export function mergeRefusal(job: Job, config: JobConfig): string | null {
   if (job.stage !== "approve" && job.stage !== "merging") return `the job is in ${job.stage}, not approve or merging`;
   if (verdictOf(job, "approver") !== "APPROVE") return "merge requires the approver's APPROVE";
-  if (!config.autoMerge) return `autoMerge is off: a person merges ${job.pr === null ? "the PR" : `PR #${job.pr}`}, then \`job reconcile ${job.issue}\``;
+  if (!config.autoMerge) {
+    // Left in merging by a crash (a live merge holds the lock, so it never gets here). It may have no passing pre-merge
+    // gate to reconcile on, so it goes through needs-human.
+    const first = job.stage === "merging" ? `run \`job advance ${job.issue} needs-human\`, then ` : "";
+    return `${autoMergeOff(config)}: ${first}a person merges ${job.pr === null ? "the PR" : `PR #${job.pr}`}, then \`job reconcile ${job.issue}\``;
+  }
   if (job.pr === null) return "the job has no PR to merge";
   return null;
 }
@@ -93,7 +104,7 @@ function afterMerged(issue: number, config: Config, deps: Pick<MergeDeps, "close
   return { closed, problems };
 }
 
-export function runMerge(root: string, issue: number, config: Config, deps: MergeDeps, now: Date): MergeResult {
+export function runMerge(root: string, issue: number, config: JobConfig, deps: MergeDeps, now: Date): MergeResult {
   const jobDir = path.join(root, "factory/jobs", jobId(issue));
   if (!fs.existsSync(jobDir)) return { ok: false, reason: `no job folder ${jobDir}` };
   const lockFile = path.join(jobDir, "merge.lock");
@@ -104,15 +115,16 @@ export function runMerge(root: string, issue: number, config: Config, deps: Merg
   let gateLock: string | null = null;
   try {
     // Nothing is read or moved until this job has the repo's merge turn: its refusals and state are judged after the wait.
+    const patience = deps.checksMs + MERGE_WORK_MS;
     let waited = 0;
     for (;;) {
       const busy = acquireLock(repoLock, now);
       if (busy === null) { repoHeld = true; break; }
-      if (waited >= MERGE_LOCK_WAIT_MS) return { ok: false, reason: `another job's merge still holds the repo merge lock after ${Math.round(waited / 60_000)} minutes: ${busy}` };
+      if (waited >= patience) return { ok: false, reason: `another job's merge still holds the repo merge lock after ${Math.round(waited / 60_000)} minutes: ${busy}` };
       deps.sleep(MERGE_LOCK_POLL_MS);
       waited += MERGE_LOCK_POLL_MS;
     }
-    // Held to the end: a `bin/gate` run beside this merge would write its report under this one's guard, and its job over this one's.
+    // Held to the end: a `bin/gate` run beside this merge would take the place of its gate's sandbox, and write its job over this one's.
     const gating = acquireLock(gateLockFile(jobDir), now);
     if (gating !== null) return { ok: false, reason: gating };
     gateLock = gateLockFile(jobDir);
@@ -130,7 +142,7 @@ export function runMerge(root: string, issue: number, config: Config, deps: Merg
 
     // Already merged on the host (a person got there first, or an earlier run died after the merge): only record it.
     let priorMergedAt: string | null;
-    try { priorMergedAt = deps.prMergedAt(pr); } catch (e) { return { ok: false, reason: `could not ask GitHub whether PR #${pr} is merged: ${e instanceof Error ? e.message : String(e)}` }; }
+    try { priorMergedAt = deps.prMergedAt(pr); } catch (e) { return { ok: false, reason: `could not ask GitHub whether PR #${pr} is merged: ${messageOf(e)}` }; }
     if (priorMergedAt !== null) {
       const recorded = job.stage === "approve" || (job.gate?.passed === true && job.gate.phase === "pre-merge" && job.gate.round === job.round);
       if (recorded) {
@@ -151,27 +163,30 @@ export function runMerge(root: string, issue: number, config: Config, deps: Merg
     }
 
     let wt: WorktreeInfo;
-    try { wt = deps.worktree(issue); } catch (e) { return toHuman(`no worktree to merge from: ${e instanceof Error ? e.message : String(e)}`); }
+    try { wt = deps.worktree(issue); } catch (e) { return toHuman(`no worktree to merge from: ${messageOf(e)}`); }
 
     let synced: SyncResult;
-    try { synced = deps.sync(wt.path, wt.base); } catch (e) { return toHuman(`could not bring the branch up to date with ${wt.base}: ${e instanceof Error ? e.message : String(e)}`); }
+    try { synced = deps.sync(wt.path, wt.base); } catch (e) { return toHuman(`could not bring the branch up to date with ${wt.base}: ${messageOf(e)}`); }
     if (!synced.ok) return toHuman(`the branch does not merge cleanly with ${wt.base}: ${synced.reason}`);
 
     // The gate judges the branch as it will land, after the sync. Its result is on the job before anything is pushed.
     let gate: GateResult;
-    try { gate = deps.gate(wt.path, job.round); } catch (e) { return toHuman(`the pre-merge gate could not run: ${e instanceof Error ? e.message : String(e)}`); }
+    try { gate = deps.gate(wt.path, job.round); } catch (e) { return toHuman(`the pre-merge gate could not run: ${messageOf(e)}`); }
     job = recordGate(job, gate, deps.clock());
     writeJob(root, job);
     writeGateReport(jobDir, gate); // the next build reads it: job.gate is cleared by then
     if (!gate.passed) return toHuman(`the pre-merge gate failed.\n\n${gateReport(gate)}`);
 
-    try { deps.push(wt.path, wt.branch, wt.base); } catch (e) { return toHuman(`could not push ${wt.branch}: ${e instanceof Error ? e.message : String(e)}`); }
-    try { deps.markReady(pr); } catch (e) { return toHuman(`could not mark PR #${pr} ready: ${e instanceof Error ? e.message : String(e)}`); }
-    // `verify` starts only now that the PR is ready: merging before it reports is refused, and on red or missing it must not happen.
+    try { deps.push(wt.path, wt.branch, wt.base); } catch (e) { return toHuman(`could not push ${wt.branch}: ${messageOf(e)}`); }
+    let fromDraft: boolean;
+    try { fromDraft = deps.markReady(pr); } catch (e) { return toHuman(`could not mark PR #${pr} ready: ${messageOf(e)}`); }
+    // CI that skips drafts starts only now that the PR is ready: merging before it reports is refused, and on red or missing it must not happen.
     let checks: ChecksResult;
-    try { checks = deps.awaitChecks(wt.base, synced.head); } catch (e) { return toHuman(`could not wait for the required checks on PR #${pr}: ${e instanceof Error ? e.message : String(e)}`); }
+    try { checks = deps.awaitChecks({ pr, base: wt.base, sha: synced.head, fromDraft }); } catch (e) { return toHuman(`could not wait for the required checks on PR #${pr}: ${messageOf(e)}`); }
     if (!checks.ok) return toHuman(`PR #${pr} was not merged: ${checks.reason}`);
-    try { deps.mergePr(pr, config.mergeMethod, synced.head); } catch (e) { return toHuman(`GitHub refused the merge: ${e instanceof Error ? e.message : String(e)}`); }
+    let method: Config["mergeMethod"];
+    try { method = deps.mergeMethod(synced.head) ?? config.mergeMethod; } catch (e) { return toHuman(`could not tell how to merge PR #${pr}, so it was not merged: ${messageOf(e)}`); }
+    try { deps.mergePr(pr, method, synced.head); } catch (e) { return toHuman(`GitHub refused the merge: ${messageOf(e)}`); }
 
     // `merged` only once the host says so, not when our request returned.
     let confirmedMergedAt: string | null = null;

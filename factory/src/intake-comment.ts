@@ -3,8 +3,10 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { messageOf } from "./attempt.ts";
 import type { Decision, IntakeResult } from "./intake-result.ts";
 import { jobId } from "./store.ts";
+import { surfaceLabel } from "./surfaces.ts";
 
 /** Marks the comment as the factory's, so a human can tell it from the author's own text. */
 export const HEADER = "**adu-factory intake**";
@@ -27,6 +29,12 @@ export function defang(text: string): string {
     .replace(/^(\d+)\./, "$1\\."); // last, so its backslash is not escaped again: a leading `1.` would start a list
 }
 
+/** Asks about the surfaces the job is not marked with. Every name comes from config.surfaces, never from the model's prose. */
+function surfaceQuestion({ read, marked, missing }: NonNullable<Decision["mismatch"]>): string {
+  const list = (names: string[]) => names.map((n) => `\`${n}\``).join(", ");
+  return `> Intake read this ticket as touching ${list(read)}; the job is marked ${list(marked)}. Add ${list(missing.map(surfaceLabel))}, or say why it does not apply.`;
+}
+
 /**
  * The fixed template. Null when nothing is posted: PROCEED.
  * `decision.verdict` is the spine's, so an override to NEEDS-INFO still gets an explanation.
@@ -34,10 +42,12 @@ export function defang(text: string): string {
 export function intakeComment(decision: Decision, result: IntakeResult): string | null {
   if (decision.verdict === "NEEDS-INFO") {
     const qs = result.questions.map(defang).filter((q) => q !== "");
-    const body = qs.length > 0
-      ? qs.map((q, i) => `> ${i + 1}. ${q}`).join("\n")
-      : "> The ticket's surface label does not match what the ticket describes. Please check the label and the description.";
-    return `${HEADER}: this ticket needs more information before work can start.\n\n${body}\n\nReply on this issue, and intake will run again.`;
+    const asked = [
+      ...(qs.length > 0 ? [qs.map((q, i) => `> ${i + 1}. ${q}`).join("\n")] : []),
+      ...(decision.mismatch !== null ? [surfaceQuestion(decision.mismatch)] : []),
+    ];
+    if (asked.length === 0) asked.push("> The ticket cannot be built as written. Please check its description and acceptance criteria.");
+    return `${HEADER}: this ticket needs more information before work can start.\n\n${asked.join("\n\n")}\n\nReply on this issue, and intake will run again.`;
   }
   if (decision.verdict === "REJECT") {
     // The reason is attacker-influenced prose when injection is suspected: constant text only
@@ -76,7 +86,7 @@ export function postIntakeComment(
   try {
     post(body);
   } catch (e) {
-    throw new Error(`the intake comment was not confirmed posted; delete ${marker}, then run "job intake-post ${issue}" to retry: ${e instanceof Error ? e.message : String(e)}`);
+    throw new Error(`the intake comment was not confirmed posted; delete ${marker}, then run "job intake-post ${issue}" to retry: ${messageOf(e)}`);
   }
   return { posted: true };
 }

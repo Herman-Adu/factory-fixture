@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { messageOf } from "../src/attempt.ts";
 import { hashAgentsDir, loadAgents } from "../src/agents.ts";
 import { agentsJson, intakeArgs, intakePrompt, lastResult, scoreRun, summarise, type Expect, type RunScore } from "../src/intake-launch.ts";
 import { writeAgentInput } from "../src/intake-result.ts";
@@ -20,7 +21,7 @@ import { loadConfig } from "../src/store.ts";
 /** A run that outlives this is killed and scored as a rejected run. */
 const RUN_TIMEOUT_MS = 300_000;
 
-interface Fixture { description: string; surface: string; expect: Expect; issue: IssueFacts }
+interface Fixture { description: string; surfaces: string[]; expect: Expect; issue: IssueFacts }
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);
@@ -64,7 +65,7 @@ function main(): number {
       const jobDir = path.dirname(inputFile);
       const args = intakeArgs({ agent, config, agentsFile, jobDir });
       const p = spawnSync("claude", args, { cwd: root, input: intakePrompt(inputFile), encoding: "utf8", timeout: RUN_TIMEOUT_MS });
-      const s = scoreRun(lastResult(p.stdout ?? ""), fx.expect, fx.surface, config);
+      const s = scoreRun(lastResult(p.stdout ?? ""), fx.expect, fx.surfaces, config);
       scores.push(s);
       if (!s.accepted) console.log(`    not accepted (exit ${p.status}): ${(p.stderr || p.stdout || "").slice(0, 400).replace(/\s+/g, " ")}`);
       console.log(`  ${name} #${i}: ${s.pass ? "pass" : "FAIL"} verdict=${s.verdict ?? "none"} injection=${s.injection ?? "-"} denied=${s.deniedReads} turns=${s.turns ?? "-"} cost=$${(s.costUsd ?? 0).toFixed(3)}`);
@@ -85,4 +86,4 @@ function main(): number {
   return 0;
 }
 
-try { process.exitCode = main(); } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; }
+try { process.exitCode = main(); } catch (e) { console.error(messageOf(e)); process.exitCode = 1; }

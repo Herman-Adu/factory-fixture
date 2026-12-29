@@ -10,6 +10,7 @@
       "--prefer-offline"
     ]
   ],
+  "devServer": { "command": ["node", "src/page-server.ts", "{port}"], "port": 3000, "health": "/", "expect": 200 },
   "verify": {
     "steps": [
       "typecheck",

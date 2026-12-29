@@ -42,10 +42,12 @@ export function parseWorktrees(text) {
   let cur = null;
   for (const line of text.split(/\r?\n/)) {
     if (line.startsWith("worktree ")) {
-      cur = { path: line.slice(9), branch: null };
+      cur = { path: line.slice(9), branch: null, locked: null };
       out.push(cur);
     } else if (cur && line.startsWith("branch ")) {
       cur.branch = line.slice(7).replace(/^refs\/heads\//, "");
+    } else if (cur && /^locked( |$)/.test(line)) {
+      cur.locked = line.slice(7);
     }
   }
   return out;
@@ -80,6 +82,15 @@ export function branchFromIssue({ number, title, labels = [] }) {
     .join("-");
   return `${type}/${number}-${slug || "work"}`;
 }
+
+/** On a ticket whose result is a decision or an answer, not a change to the repo: no worktree, no PR, its own rungs. */
+export const NO_DIFF_LABEL = "no-diff";
+
+/** Whether an issue, as the REST API gives it, carries that label. */
+export const isNoDiff = (issue) => (issue.labels ?? []).some((l) => l.name === NO_DIFF_LABEL);
+
+/** Who an issue is assigned to. */
+export const logins = (issue) => (issue.assignees ?? []).map((a) => a.login);
 
 /** Matches the branch of an issue, whatever its type. */
 export const issueBranch = (issue) => new RegExp(`^[a-z]+/${issue}-`);

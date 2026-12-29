@@ -1,12 +1,21 @@
-// bin/install <target-repo>: copy the spine into a project and pin the template SHA.
+// bin/install <target-repo> [--dry-run] [--accept <path>]... [--accept-check <name>]...
+// Copy the spine into a project and pin the template SHA.
 //
-// Always refreshed: factory/src, factory/bin, factory/dashboard, and the work chain (scripts/, the station skills and Matt's pinned set in .claude/skills,
-// the Stop hook in .claude/settings.json), each chain file hashed in the lock.
-// Never overwritten if present: factory/config.json, checks.json, worktree.json,
+// --dry-run       write nothing: list what would be added, replaced, removed and kept, and what would stop the install (exit 1).
+// --accept        replace this one file, or this one skill folder, although its text was never shipped (src/install-plan.ts).
+// --accept-check  this required check is reported by something other than a workflow of the repo.
+//
+// Everything that can stop the install is looked at before anything is written.
+//
+// Refreshed, unless a file holds an edit nobody accepted: factory/src, factory/bin, factory/dashboard, and the work chain (scripts/, the station skills and Matt's pinned set in .claude/skills),
+// each file hashed in the lock. Merged into .claude/settings.json, which is the project's own: the Stop hook and the factory's allow rules.
+// Never overwritten if present: factory/config.json, checks.json,
 // .github/workflows/conventions.yml (a project often has its own; the template's is
 // written only when there is none), worktree.config.json (they are the project's own).
 // Upgraded only while the project has not edited them: CLAUDE.md, AGENTS.md, docs/agents/*. An edited one is
 // kept, and named while it may be behind the template; a deleted one stays deleted (src/chain.ts).
+// Removed: what the factory had before it ran on the chain's worktree engine, its own engine files and
+// factory/worktree.json. That one stops the install instead while it says something worktree.config.json does not.
 // Never written: factory/addenda, what the project adds to an agent's prompt; each file is hashed in the lock.
 // Writes factory.lock.json with the template's commit. The copy is all-or-nothing: if it
 // fails partway, every path it touched is restored and the old lock stays.
@@ -16,25 +25,34 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { parseArgs } from "node:util";
+
+import { z } from "zod";
 
 import { ADDENDA_DIR, addendaDrift, assertAddenda, hashAddenda, readAddenda } from "../src/addenda.ts";
-import { assertRegularPath, installAgents, loadAgents, lstatOrNull } from "../src/agents.ts";
-import { installChain, templateHistory } from "../src/chain.ts";
-import { exitCodeOf, formatFindings, reason } from "../src/doctor.ts";
+import { assertRegularPath, hashText, installAgents, loadAgents } from "../src/agents.ts";
+import { applyChain, linkProblem, planChain, symlinkIn, templateHistory, type ChainPlan } from "../src/chain.ts";
+import { CHAIN_SCRIPTS, exitCodeOf, formatFindings, reason, wantedLabels } from "../src/doctor.ts";
 import { diagnose, ghGet, realProbe } from "../src/doctor-run.ts";
+import { acceptedPath, filesUnder, leftBehind, ownedFiles, planOwned, realHistories, unusableAccepts } from "../src/install-plan.ts";
+import { ciProblems, dryRunReport, leftoversReport, stoppedProblems } from "../src/install-report.ts";
 import { setupTarget } from "../src/setup.ts";
 import { installClaudeVerdict } from "../src/claude-version.ts";
-import { FactoryLockSchema, type FactoryLock } from "../src/schemas.ts";
+import { ChecksSchema, ConfigSchema, FactoryLockSchema, type FactoryLock } from "../src/schemas.ts";
 import { configVersionProblem, loadConfig } from "../src/store.ts";
 import { RollbackFailed, allOrNothing } from "../src/transaction.ts";
-import { chainFiles, repoOfRemote, shippedBefore } from "../src/chain-manifest.mjs";
+import { WORKTREE_JSON, retireWorktreeJson, type Retirement } from "../src/worktree-json.ts";
+import { parseConfig, readConfig, type ChainConfig } from "../../scripts/worktree/config.mjs";
+import { readPackageManager, runScript, type PackageManager } from "../../scripts/worktree/package-manager.mjs";
+import { checksStarter, configStarter, readDependencies, readScripts, worktreeConfigStarter } from "../src/starters.ts";
+import { FACTORY_DIRS, chainFiles, factoryFiles, repoOfRemote, shippedBefore } from "../src/chain-manifest.mjs";
 
 const CONVENTIONS = ".github/workflows/conventions.yml";
 const LOCK = "factory.lock.json";
+const CHECKS = "factory/checks.json";
 const SETTINGS = ".claude/settings.json";
 
 const template = path.resolve(import.meta.dirname, "../..");
-const target = process.argv[2] ? path.resolve(process.argv[2]) : null;
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -44,7 +62,21 @@ function fail(msg: string): never {
   process.exit(1);
 }
 
-if (!target) fail("usage: install <target-repo>");
+const USAGE = "usage: install <target-repo> [--dry-run] [--accept <file or skill folder>]... [--accept-check <check name>]...";
+
+function readArgs() {
+  try {
+    const { values, positionals } = parseArgs({
+      allowPositionals: true,
+      options: { "dry-run": { type: "boolean", default: false }, accept: { type: "string", multiple: true, default: [] }, "accept-check": { type: "string", multiple: true, default: [] } },
+    });
+    if (positionals.length !== 1) throw new Error(positionals.length === 0 ? "no target repo given" : `one target repo, not ${positionals.length}`);
+    return { target: path.resolve(positionals[0] as string), dryRun: values["dry-run"], accept: values.accept.map(acceptedPath), acceptChecks: values["accept-check"] };
+  } catch (e) {
+    fail(`${(e as Error).message}\n${USAGE}`);
+  }
+}
+const { target, dryRun, accept, acceptChecks } = readArgs();
 if (!fs.existsSync(path.join(target, ".git"))) fail(`${target} is not a git repository`);
 if (target === template) fail("the target is the template itself");
 if (git(template, "status", "--porcelain")) fail("the template has uncommitted changes; commit first so the pinned SHA is true");
@@ -73,11 +105,63 @@ const sha = git(template, "rev-parse", "HEAD");
 // config.json is the project's own and never overwritten, but the spine being copied needs
 // the current schemaVersion. Refuse before copying anything, so a project is never left
 // with a spine that cannot read its own config.
+// Problems are collected, so the dry run still lists the rest and an install names all that is wrong at once. Only what the
+// list itself needs is fatal: the arguments, a clean template, Claude Code and the package manager.
+const problems: string[] = [];
 const configProblem = configVersionProblem(path.join(target, "factory/config.json"));
-if (configProblem !== null) fail(configProblem);
+if (configProblem !== null) problems.push(configProblem);
+for (const [rel, schema] of [["factory/config.json", ConfigSchema], [CHECKS, ChecksSchema]] as const) {
+  const file = path.join(target, rel);
+  if (!fs.existsSync(file) || (schema === ConfigSchema && configProblem !== null)) continue;
+  try {
+    const read = schema.safeParse(JSON.parse(fs.readFileSync(file, "utf8")));
+    if (!read.success) throw new Error(`\n${z.prettifyError(read.error)}`);
+  } catch (e) {
+    problems.push(`${file} is kept, and the new scripts cannot read it: ${(e as Error).message}\nFix it and re-run`);
+  }
+}
 
-const refreshed = ["factory/src", "factory/bin", "factory/dashboard"];
-const keepIfPresent = ["factory/config.json", "factory/checks.json", "factory/worktree.json", CONVENTIONS];
+// The starters, the doctor and the builder follow the repo's package manager, so a repo that does not tell is refused too.
+let pm: PackageManager;
+try {
+  pm = readPackageManager(target);
+} catch (e) {
+  fail(`${(e as Error).message}, and re-run; nothing was changed.`);
+}
+
+const CONFIG = "worktree.config.json";
+
+const scripts = readScripts(target);
+
+/**
+ * The same refusals for worktree.config.json: the engine being copied rejects a key it does not know, and the
+ * retired factory/worktree.json may hold settings that are nowhere else. `retirement` is null when there is nothing to retire or it may not be, `config` when it cannot be read.
+ */
+function checkWorktreeConfig(project: string): { retirement: Retirement | null; config: ChainConfig | null } {
+  const own = path.join(project, CONFIG);
+  const hasOwn = fs.existsSync(own);
+  const file = hasOwn ? own : path.join(template, "chain/templates", CONFIG);
+  let config: ChainConfig;
+  try {
+    config = hasOwn ? readConfig(file) : parseConfig(JSON.parse(worktreeConfigStarter(fs.readFileSync(file, "utf8"), pm, scripts)));
+  } catch (e) {
+    problems.push(`${(e as Error).message}. Fix ${file} and re-run`);
+    return { retirement: null, config: null };
+  }
+  const old = path.join(project, WORKTREE_JSON);
+  if (!fs.existsSync(old)) return { retirement: null, config };
+  const found = retireWorktreeJson(fs.readFileSync(old, "utf8"), config);
+  if (!found.remove) {
+    problems.push(`${WORKTREE_JSON} is retired, ${CONFIG} is the only worktree config now, and the two differ${hasOwn ? "" : ` (this repo has no ${CONFIG}, so it was compared with the one install writes)`}:\n- ${found.differences.join("\n- ")}\nPut what still applies in ${CONFIG}, delete ${WORKTREE_JSON}, and re-run`);
+    return { retirement: null, config };
+  }
+  return { retirement: found, config };
+}
+const { retirement, config: chainConfig } = checkWorktreeConfig(target);
+
+const keepIfPresent = ["factory/config.json", CHECKS, CONVENTIONS];
+/** Shipped once: the factory's own worktree engine, and the guard on the job records from before the sandbox. Nothing uses them, and the copy below deletes nothing. */
+const RETIRED = ["factory/bin/worktree.ts", "factory/src/worktree.ts", "factory/src/sweep.ts", "factory/src/guard.ts"];
 
 // Everything copied must be real files in the pinned commit: a symlink would be copied
 // as a link (or followed) and bring in content the SHA below does not describe. That
@@ -85,21 +169,17 @@ const keepIfPresent = ["factory/config.json", "factory/checks.json", "factory/wo
 // directory on the way down, not just the leaf.
 // The refreshed paths are required (a missing one must fail here, before anything is
 // replaced); the starters and the agents directory are optional.
-for (const rel of refreshed) assertRegularPath(template, rel, { required: true });
+for (const rel of FACTORY_DIRS) assertRegularPath(template, rel, { required: true });
 for (const rel of [...keepIfPresent, "factory/agents"]) assertRegularPath(template, rel);
 // The conventions workflow is only copied when absent, but a missing template one is still a broken template.
 assertRegularPath(template, CONVENTIONS, { required: true });
 
 // A symlink at a path the install replaces would carry the delete-and-recreate (and any
 // rollback) out of the target, so refuse it here, before anything is touched.
-for (const rel of [...refreshed, ...keepIfPresent, "factory/agents", LOCK]) {
-  let cur = target;
-  for (const part of rel.split("/")) {
-    cur = path.join(cur, part);
-    const st = lstatOrNull(cur);
-    if (st === null) break;
-    if (st.isSymbolicLink()) fail(`${cur} is a symlink; the install writes real files inside the target only. Replace it with a real directory or file and re-run`);
-  }
+const links = new Set<string>();
+for (const rel of [...FACTORY_DIRS, ...factoryFiles(template), ...RETIRED, ...filesUnder(target, "factory/agents"), ...keepIfPresent, WORKTREE_JSON, "factory/agents", LOCK]) {
+  const link = symlinkIn(target, rel);
+  if (link !== null) links.add(link);
 }
 
 // A project addendum these agents cannot take (its agent was dropped or renamed) would stop every run, so
@@ -107,7 +187,7 @@ for (const rel of [...refreshed, ...keepIfPresent, "factory/agents", LOCK]) {
 try {
   assertAddenda(target, loadAgents(path.join(template, "factory/agents")).map((a) => a.name));
 } catch (e) {
-  fail((e as Error).message);
+  problems.push((e as Error).message);
 }
 
 // The previous lock says which files an earlier install shipped, so a skill the template
@@ -124,26 +204,93 @@ let remote: string | null = null;
 try {
   remote = repoOfRemote(git(target, "remote", "get-url", "origin"));
 } catch {
-  // No origin: starters keep the name the last install used, or get an <owner>/<repo> placeholder.
+  // No origin: `starterRepo` falls back.
 }
 
 // Everything the copy below may create, replace or delete. A path the lock names that
-// leaves the target is ignored here, as installChain ignores it.
+// leaves the target is ignored here, as planChain ignores it.
 const inside = (rel: string) => !path.isAbsolute(rel) && !path.relative(target, path.resolve(target, rel)).split(path.sep).includes("..");
 const touched = [
-  ...refreshed, ...keepIfPresent, "factory/agents", SETTINGS, LOCK,
+  ...FACTORY_DIRS, ...keepIfPresent, WORKTREE_JSON, "factory/agents", SETTINGS, LOCK,
   ...chainFiles(template).map((f) => f.to),
   ...Object.keys(shippedBefore(previous ?? {})).filter(inside),
 ];
 
+/** The starters of the factory, as they would be written: proposed from what the repo has. */
+const starters: Record<string, string> = Object.fromEntries(keepIfPresent.filter((rel) => !fs.existsSync(path.join(target, rel))).map((rel) => {
+  const text = fs.readFileSync(path.join(template, rel), "utf8");
+  if (rel === CHECKS) return [rel, checksStarter(text, pm, scripts)];
+  return [rel, rel === CONVENTIONS ? text : configStarter(text, readDependencies(target))];
+}));
+
+// What would change, decided in full before the first write.
+const history = (from: string) => templateHistory(template, from);
+const histories = realHistories(template, history);
+const files = ownedFiles(template);
+let chain: ChainPlan;
+let owned: ReturnType<typeof planOwned>;
+let leftovers: string[];
+try {
+  chain = planChain(template, target, previous, remote, history, pm);
+  for (const problem of [...[...links].map(linkProblem), ...chain.problems]) if (!problems.includes(problem)) problems.push(problem);
+  owned = planOwned({ target, files, retired: RETIRED, lock: previous, histories, accept });
+  leftovers = leftBehind(target, files, [...chain.removed, ...owned.removed, ...owned.accepted, ...owned.stopped]);
+} catch (e) {
+  fail(`${(e as Error).message}. Nothing was changed.`);
+}
+const takenScripts = Object.entries(CHAIN_SCRIPTS).filter(([name, command]) => scripts[name] !== undefined && scripts[name] !== command).map(([name, command]) => `"${name}" is now "${scripts[name]}", and the chain needs "${command}"`);
+
+const unusable = unusableAccepts(accept, files, owned);
+if (unusable.length > 0) problems.push(`--accept takes one file this install replaces, or one skill folder of it, and these are neither: ${unusable.join(", ")}`);
+problems.push(...stoppedProblems(owned, files, target, template));
+if (owned.stopped.length > 0 && git(template, "rev-parse", "--is-shallow-repository") === "true") {
+  problems.push("the template is a shallow clone, so an older version of ours may be taken for an edit: run `git fetch --unshallow` in it and re-run");
+}
+if (chainConfig !== null) {
+  const dir = ".github/workflows";
+  const names = fs.existsSync(path.join(target, dir)) ? fs.readdirSync(path.join(target, dir)).filter((f) => /\.ya?ml$/.test(f)) : [];
+  const workflows = Object.fromEntries(names.map((f) => [`${dir}/${f}`, fs.readFileSync(path.join(target, dir, f), "utf8")]));
+  const conventions = { path: CONVENTIONS, text: fs.readFileSync(path.join(template, CONVENTIONS), "utf8") };
+  problems.push(...ciProblems(workflows, conventions, chainConfig.requiredChecks.filter((c) => !acceptChecks.includes(c))));
+}
+
+if (dryRun) {
+  const proposed = { ...starters, ...(chain.config === "written" ? { [CONFIG]: chain.writes.get(CONFIG) as string } : {}) };
+  console.log(dryRunReport({
+    target, owned, chain, proposed, leftovers, takenScripts,
+    kept: [...keepIfPresent.filter((rel) => starters[rel] === undefined), ...(chain.config === "kept" ? [CONFIG] : [])],
+    removed: retirement === null ? [] : [WORKTREE_JSON],
+    hasLock: fs.existsSync(path.join(target, LOCK)),
+  }));
+  for (const [rel, text] of Object.entries(proposed)) {
+    if (rel !== CONVENTIONS) console.log(`\nproposed ${rel}, from what this repo has. To change it, save your own there before you install:\n${text.trimEnd()}`);
+  }
+  if (chainConfig === null && chain.config === "kept") {
+    console.log(`\nproposed in place of the ${CONFIG} the new scripts cannot read; bring over the settings that still apply:\n${worktreeConfigStarter(fs.readFileSync(path.join(template, "chain/templates", CONFIG), "utf8"), pm, scripts).trimEnd()}`);
+  }
+  console.log("\nThe install also lists factory/jobs/ in .gitignore and creates these labels on GitHub, where missing: the queue and waiting labels of factory/config.json, and no-diff.");
+}
+if (problems.length > 0) fail(`${dryRun ? "the install would stop" : "stopped, nothing was changed"}:\n${problems.map((b) => `- ${b}`).join("\n")}${dryRun ? "" : "\nSee everything it would do: add --dry-run"}`);
+if (dryRun) process.exit(0);
+
 try {
   allOrNothing(target, touched, () => {
-    for (const rel of refreshed) {
+    for (const rel of FACTORY_DIRS) {
       const from = path.join(template, rel);
       const to = path.join(target, rel);
       fs.mkdirSync(path.dirname(to), { recursive: true });
       fs.cpSync(from, to, { recursive: true, force: true });
       console.log(`install: wrote ${rel}`);
+    }
+    for (const rel of RETIRED) {
+      if (!fs.existsSync(path.join(target, rel))) continue;
+      fs.rmSync(path.join(target, rel));
+      console.log(`install: removed ${rel} (the factory runs on scripts/worktree.mjs now)`);
+    }
+    if (retirement !== null) {
+      fs.rmSync(path.join(target, WORKTREE_JSON));
+      console.log(`install: removed ${WORKTREE_JSON} (${CONFIG} is the only worktree config now)`);
+      for (const d of retirement.differences) console.warn(`install: warning: the ${WORKTREE_JSON} starter no longer applies to the factory's worktrees: ${d}. Set it there if this project needs it`);
     }
     for (const rel of keepIfPresent) {
       const to = path.join(target, rel);
@@ -152,8 +299,8 @@ try {
         continue;
       }
       fs.mkdirSync(path.dirname(to), { recursive: true });
-      fs.copyFileSync(path.join(template, rel), to);
-      console.log(`install: wrote ${rel} (starter, edit it for this project)`);
+      fs.writeFileSync(to, starters[rel] as string);
+      console.log(`install: wrote ${rel} (proposed from what this repo has: confirm it before you commit)`);
     }
 
     // Agents are template-owned data: replace the directory (so a deleted agent cannot
@@ -169,7 +316,10 @@ try {
       ? `install: kept ${ADDENDA_DIR} (the project's own, ${Object.keys(addenda).length} file(s), hashed in the lock)`
       : `install: no ${ADDENDA_DIR}: to name changes this project never wants merged without a person, see factory/agents/README.md, "Project addenda"`);
 
-    const chain = installChain(template, target, previous, remote, (from) => templateHistory(template, from));
+    applyChain(target, chain);
+    for (const [what, rels] of [["replaced an older version of", owned.replaced], ["replaced or removed, as accepted,", owned.accepted], ["removed, as the template no longer has it,", owned.removed]] as const) {
+      if (rels.length > 0) console.log(`install: ${what} ${rels.join(", ")}`);
+    }
     console.log(`install: wrote the work chain (${Object.keys(chain.files).length} file(s), hashed in the lock)`);
     for (const rel of chain.starters.written) console.log(`install: wrote ${rel} (starter, edit it for this project)`);
     for (const rel of chain.starters.updated) console.log(`install: updated ${rel} (a starter as the template once shipped it, so with no edits of this project)`);
@@ -183,12 +333,12 @@ try {
         : `git -C "${template}" diff ${s.since} ${sha} -- ${s.from}`;
       console.warn(`install: warning: ${s.to} may be stale: kept as the project's own, but ${why}. Bring over what applies: ${compare}`);
     }
-    console.log(chain.config === "written" ? "install: wrote worktree.config.json (settings, edit them for this project)" : "install: kept worktree.config.json (the project's own)");
+    console.log(chain.config === "written" ? "install: wrote worktree.config.json (proposed from what this repo has: confirm it before you commit)" : "install: kept worktree.config.json (the project's own)");
     for (const rel of chain.removed) console.log(`install: removed ${rel} (no longer shipped)`);
     for (const w of chain.warnings) console.warn(`install: warning: ${w}`);
-    if (chain.settings !== "unchanged") console.log(`install: ${chain.settings} the Stop hook in .claude/settings.json`);
+    if (chain.settings !== "unchanged") console.log(`install: ${chain.settings} the Stop hook and the factory's allow rules in .claude/settings.json`);
 
-    const lock = { schemaVersion: 1, template: "Herman-Adu/adu-factory", sha, installedAt: new Date().toISOString(), agents, addenda, chain: chain.files, starters: chain.starterLock, repo: chain.repo };
+    const lock = { schemaVersion: 1, template: "Herman-Adu/adu-factory", sha, installedAt: new Date().toISOString(), agents, addenda, chain: chain.files, factory: Object.fromEntries(files.filter((f) => FACTORY_DIRS.some((dir) => f.to.startsWith(`${dir}/`))).map((f) => [f.to, hashText(f.text)])), starters: chain.starterLock, repo: chain.repo };
     fs.writeFileSync(path.join(target, LOCK), `${JSON.stringify(lock, null, 2)}\n`);
     console.log(`install: pinned ${sha.slice(0, 12)} in factory.lock.json`);
   });
@@ -198,18 +348,20 @@ try {
 // Setup: the only writes after the copy, each safe to repeat. A second install adds nothing here.
 {
   const config = loadConfig(target);
-  const setup = setupTarget(target, [config.queueLabel, ...config.waitingLabels], remote === null ? null : {
+  const setup = setupTarget(target, wantedLabels(config), remote === null ? null : {
     labels: () => (ghGet(target, `repos/${remote}/labels?per_page=100`) as Array<Record<string, unknown>>).map((l) => String(l["name"])),
     create: (name) => { execFileSync("gh", ["api", "-X", "POST", `repos/${remote}/labels`, "-f", `name=${name}`], { cwd: target, stdio: ["ignore", "pipe", "pipe"] }); },
   });
   console.log(setup.gitignoreAdded.length > 0 ? `install: added ${setup.gitignoreAdded.join(", ")} to .gitignore` : "install: .gitignore already lists factory/jobs/");
   if (setup.labelsCreated === null) console.warn(`install: warning: labels were not set up (${setup.labelsError}); the doctor below says what is missing`);
-  else console.log(setup.labelsCreated.length > 0 ? `install: created the label(s) ${setup.labelsCreated.join(", ")}` : "install: the queue and waiting labels already exist");
+  else console.log(setup.labelsCreated.length > 0 ? `install: created the label(s) ${setup.labelsCreated.join(", ")}` : `install: the labels ${wantedLabels(config).join(", ")} already exist`);
 }
 
-console.log("install: next, add `zod` to the target's dependencies and run its Node on the .nvmrc major.");
-console.log('install: the chain also needs these package.json scripts: "verify": "node scripts/verify.mjs", "skills:check": "node scripts/skills-vendor.mjs check", "skills:pull": "node scripts/skills-vendor.mjs pull"; list the verify steps in worktree.config.json.');
-console.log("install: then, or the chain will not work: (1) the CI job `verify` skips drafts, runs on `ready_for_review` and runs `npm ci` then `npm run verify`; (2) the branch ruleset has Copilot review of draft pull requests turned on; (3) each file named above as possibly stale is brought into line with the template. Details: the template's README, \"Steps in each installed repo\".");
+console.log(leftoversReport(leftovers, takenScripts));
+
+console.log("\ninstall: next, add `zod` to the target's dependencies and run its Node on the .nvmrc major.");
+console.log(`install: the chain also needs these package.json scripts: ${Object.entries(CHAIN_SCRIPTS).map(([name, command]) => `"${name}": "${command}"`).join(", ")}; list the verify steps in worktree.config.json.`);
+console.log(`install: then, or the chain will not work: (1) the CI job, named as \`requiredChecks\` in worktree.config.json says (\`verify\` by default), skips drafts, runs on \`ready_for_review\` and runs \`${pm.install.join(" ")}\` then \`${runScript(pm, "verify").join(" ")}\`; (2) the branch ruleset has Copilot review of draft pull requests turned on; (3) each file named above as possibly stale is brought into line with the template. Details: the template's README, "Steps in each installed repo".`);
 
 // The doctor ends the install: a broken install says so, and the files stay (the copy is already atomic).
 console.log("\ninstall: doctor");

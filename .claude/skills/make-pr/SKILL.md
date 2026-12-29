@@ -19,13 +19,13 @@ too large to summarise with confidence.
 - Run `git fetch origin main` first, so every diff below is against the current base.
 - Branch: `git branch --show-current`. On `main`: stop, "switch to a feature branch".
 - Issue: the digits after the `/` in `<type>/<n>-<slug>`; fetch
-  `gh api repos/{owner}/{repo}/issues/<n>` and check the title relates to the diff.
+  `gh api "repos/{owner}/{repo}/issues/<n>"` and check the title relates to the diff.
 - Diff: `git diff origin/main...HEAD --stat`, `git status --short`, `git log origin/main..HEAD --oneline`; read the diff.
 
 ## 2. Local gate before pushing
 
 Commit any pending changes first (§3), then run `node scripts/worktree.mjs cleared` in the
-worktree. Exit `0` means `npm run verify` and the review are both on record for this
+worktree. (In a pnpm or yarn repo, read `pnpm run` or `yarn run` for `npm run` in this skill.) Exit `0` means `npm run verify` and the review are both on record for this
 exact head: go to §4. Otherwise run only what it prints as `missing`, as below, and
 run it again if more commits land before the push. Whatever the exit code, when it prints
 `review: recorded (verified template re-install)`, say so in the PR body ("Code review
@@ -72,15 +72,15 @@ check validates it and the `<type>/<issue>-<slug>` branch. Body: fill `.github/p
 exactly, WHY before WHAT; tick only what the diff satisfies; add `Closes #<n>`.
 
 First check whether the branch already has an open PR
-(`gh api -X GET repos/{owner}/{repo}/pulls -f head="<owner>:<branch>" -f state=open`).
+(`gh api -X GET "repos/{owner}/{repo}/pulls" -f head="<owner>:<branch>" -f state=open`).
 If it does, push and report it; otherwise create it:
 
 ```bash
-gh api repos/{owner}/{repo}/pulls --input <tmpfile.json>   # title, head, base=main, body, draft=true
+gh api "repos/{owner}/{repo}/pulls" --input <tmpfile.json>   # title, head, base=main, body, draft=true
 ```
 
 Build the JSON in a temp file so newlines and backticks survive. Open it as a
-**draft** (`"draft": true`): the repo's `verify` check skips drafts and runs when
+**draft** (`"draft": true`): the repo's CI skips drafts and runs when
 `finish-work` marks the PR ready. Copilot does not review on push: the one
 review per PR is requested by hand (step 5).
 
@@ -110,7 +110,7 @@ End the station with this line, and nothing else is the end of it (`copilot` mod
 
 First, record anything you found that is out of this ticket's scope, before you
 report it: comment on the ticket it affects
-(`gh api repos/{owner}/{repo}/issues/<m>/comments -f body="..."`), or file a new
+(`gh api "repos/{owner}/{repo}/issues/<m>/comments" -f body="..."`), or file a new
 issue when none covers it, and give the number in the report. A finding that lives
 only in this session is lost when the terminal closes.
 

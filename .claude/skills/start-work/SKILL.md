@@ -24,8 +24,8 @@ this skill writes none. Mechanics live in `scripts/worktree.mjs` and
 
 Never invent a branch name or an issue number. With no argument, ask.
 
-If the branch already has a worktree (`git worktree list`), reuse it: run steps 2 and 4 (both
-are idempotent), then report in step 5.
+If the branch already has a worktree (`git worktree list`), reuse it: run steps 2, 3 and 4 (all
+safe to repeat), then report in step 5.
 
 ## 2. Read and claim the ticket
 
@@ -33,13 +33,18 @@ are idempotent), then report in step 5.
 (facts about a ticket live in its comments):
 
 ```bash
-gh api repos/{owner}/{repo}/issues/<n>
-gh api --paginate repos/{owner}/{repo}/issues/<n>/comments
+gh api "repos/{owner}/{repo}/issues/<n>"
+gh api --paginate "repos/{owner}/{repo}/issues/<n>/comments"
 node scripts/worktree.mjs claim <n>
 ```
 
 `claim` assigns the ticket to your real login, so `worktree.mjs next` stops
 offering it. Exit `3`: it is closed, a pull request or someone else's; say which and stop.
+
+**Labelled `no-diff`?** Its result goes on the issue, so once claimed skip steps 3 and 4 and
+report in step 5 with `Worktree: none (no-diff)` and no branch, base or servers. The block
+then has its own rungs and says how to close the ticket (`docs/agents/rungs.md`). If the
+ticket has a worktree all the same, start nothing in it and report its path: the block names it too.
 
 ## 3. Create the worktree
 
@@ -51,22 +56,32 @@ Cuts from `origin/<base>` (`base` in `worktree.config.json`, `main` by default; 
 branch), places the tree at
 `<repo-parent>/worktrees/<type>-<n>-<slug>`, refuses to nest, copies
 the config's `copy` files if present and runs its `postSetup` commands (for example
-`npm ci`). The last stdout line is the
+`npm ci` or `pnpm install --frozen-lockfile`). The last stdout line is the
 absolute path. Do not `cd` there: a `cd` does not persist between tool calls,
 so every later station addresses the worktree by absolute path.
 
-## 4. Dev server (a step, not a favour)
+For a branch that already has a worktree, `create` makes that one ready again: it stops its dev server
+if `dev start` started it (step 4 starts it again; an environment is left up), keeps every `copy` file
+that is there and names it, copies one that is missing, and runs `postSetup` again. When the
+folder is gone, it makes the worktree again from its branch. The copies are all made anew only then, and
+when the first `create` ended before they were done. The branch and its commits stay as they are. When
+it refuses, its message says what to do.
+
+## 4. Servers (a step, not a favour)
+
+Run the line for each block `worktree.config.json` has, the environment first:
 
 ```bash
-node scripts/worktree.mjs dev start "<absolute worktree path>"
+node scripts/worktree.mjs env start "<absolute worktree path>"   # "environment"
+node scripts/worktree.mjs dev start "<absolute worktree path>"   # "devServer" or "devServers"
 ```
 
-Only when `worktree.config.json` has a `devServer`; without one, skip this step and
-report `Servers: none (no devServer configured)`. Quote the path; Windows paths
-contain spaces. Gates on the configured health route answering the configured
-status, not on an open port. Exit `0` up; `3` another process owns the dev port
-(say so; offer to stop it, or re-run with `--port <N>`); `1` started but unhealthy
-(see `<worktree>/.dev-server.log`). A non-zero exit does not fail the station: the
+With none of them, skip this step and report `Servers: none (none configured)`.
+Quote the path; Windows paths contain spaces. `env start` can take minutes: run it in the
+background and wait for its exit. Both gate on health, not on an open port. Exit `0` up, with
+the URLs on stdout; `3` a port or address is taken, and the message names the holder (say so;
+offer to stop it, or what the message suggests); `1` failed or unhealthy (for `dev`, see
+`<worktree>/.dev-server.log`). A non-zero exit does not fail the station: the
 worktree is the artifact.
 
 ## 5. Report, then stop
@@ -76,7 +91,7 @@ Branch:   <branch>
 Base:     origin/<base>
 Worktree: <absolute path>
 Issue:    #<n> <title>
-Servers:  <dev verdict>
+Servers:  <verdict and URLs>
 ```
 
 Then run `node scripts/worktree.mjs rungs <n>` and paste its stdout verbatim as
